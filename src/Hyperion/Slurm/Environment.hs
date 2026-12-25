@@ -1,8 +1,13 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+
 module Hyperion.Slurm.Environment where
 
 import Control.Applicative       ((<|>))
 import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
 import Data.Maybe                (fromMaybe)
+import Data.Time.Clock           (UTCTime)
+import Data.Time.Clock.POSIX     (posixSecondsToUTCTime)
 import Hyperion.OsString         (OsString, fromString)
 import System.Environment        (lookupEnv)
 import System.Process            (readCreateProcess, shell)
@@ -38,3 +43,28 @@ lookupHeadNode :: IO (Maybe OsString)
 lookupHeadNode = do
   node <- lookupEnv "SLURMD_NODENAME"
   pure $ fromString <$> node
+
+-- | When a Slurm job started, and when Slurm ends it at the latest: at its
+-- time limit.
+data JobPeriod = MkJobPeriod
+  { start :: UTCTime
+  , end   :: UTCTime
+  } deriving (Eq, Show)
+
+-- | The 'JobPeriod' of the Slurm job this process runs in: 'Nothing' outside
+-- a Slurm job, and in one whose Slurm does not say.
+lookupJobPeriod :: IO (Maybe JobPeriod)
+lookupJobPeriod =
+  jobPeriodFrom <$> lookupEnv "SLURM_JOB_START_TIME" <*> lookupEnv "SLURM_JOB_END_TIME"
+
+-- | The 'JobPeriod' from the values of @SLURM_JOB_START_TIME@ and
+-- @SLURM_JOB_END_TIME@, which are seconds since the epoch. On Expanse (Slurm
+-- 23.02) the end was seen to be the start plus the time limit in a job of
+-- its shared partition and in one of its preempt partition; a job that Slurm
+-- puts back in the queue was not looked at.
+jobPeriodFrom :: Maybe String -> Maybe String -> Maybe JobPeriod
+jobPeriodFrom startSeconds endSeconds =
+  MkJobPeriod <$> (startSeconds >>= time) <*> (endSeconds >>= time)
+  where
+    time :: String -> Maybe UTCTime
+    time = fmap (posixSecondsToUTCTime . fromInteger) . readMaybe

@@ -8,6 +8,7 @@ module Hyperion.Main where
 import Control.Monad             (unless)
 import Control.Monad.Catch       (SomeException, try)
 import Data.Maybe                (isJust)
+import GHC.IO.Encoding           (setLocaleEncoding)
 import Hyperion.Cluster          (Cluster, ClusterEnv (..), ProgramInfo (..),
                                   newClusterEnv, runCluster,
                                   runDBWithProgramInfo)
@@ -19,23 +20,31 @@ import Hyperion.Log              qualified as Log
 import Hyperion.OsPath           ((<.>))
 import Hyperion.Remote           (runProcessLocalWithRT)
 import Hyperion.Server           (newServerState, withHyperionServer)
+import Hyperion.Slurm.Budget     (BudgetLimit, budgetLimit, inCoreHours,
+                                  limitAmount, noBudget, withBudget)
 import Hyperion.Util             (logMemoryUsage)
-import Hyperion.Worker           (initWorkerRemoteTable, runWorker,
-                                  serviceNodeId)
+import Hyperion.Worker           (WorkerEnd (..), initWorkerRemoteTable,
+                                  runWorker, serviceNodeId)
 import Options.Applicative
 import System.Console.Concurrent (withConcurrentOutput)
 import System.Directory.OsPath   (removeFile)
 import System.Environment        (getEnvironment)
+import System.Exit               (exitFailure)
+import System.IO                 (hSetEncoding, stderr, stdout, utf8)
 import System.Posix.Process      (getProcessID)
 import System.Posix.Signals      (Handler (..), installHandler, raiseSignal,
                                   sigINT, sigTERM)
+import Text.Read                 (readMaybe)
 
 -- | The type for command-line options to 'hyperionMain'. Here @a@ is
 -- the type for program-specific options.  In practice we want @a@ to
 -- be an instance of 'Show'
 data HyperionOpts a =
-    HyperionMaster a      -- ^ Constructor for the case of a master
-                          -- process, holds program-specific options
+    HyperionMaster BudgetLimit a
+                          -- ^ Constructor for the case of a master
+                          -- process, holds the limit on the cost of
+                          -- the jobs it submits and program-specific
+                          -- options
   | HyperionWorker Worker -- ^ Constructor for the case of a worker
                           -- process, holds 'Worker' which is parsed
                           -- by 'workerOpts'
@@ -53,15 +62,41 @@ hyperionOpts programOpts = subparser $ mconcat
     info (helper <*> (HyperionWorker <$> workerOpts)) $
     progDesc "Run a worker process. Usually this is run automatically."
   , command "master" $
-    info (helper <*> (HyperionMaster <$> programOpts)) $
+    info (helper <*> (HyperionMaster <$> limit <*> programOpts)) $
     progDesc "Run a master process"
   ]
+  where
+    limit = option (eitherReader readLimit) $
+      long "core-hours" <> metavar "NUMBER" <> value noBudget
+      <> help "The budget for the Slurm jobs this program submits, in core-hours. The \
+              \default is 0: the program can submit no job. A job that has not ended \
+              \counts at its time limit, so \
+              \this also limits how many jobs are out at once. A job that does not fit \
+              \waits for the jobs that are out; if they leave no room, the program stops \
+              \with an error. Nothing is cancelled. A job is let in by the CPUs it asks \
+              \for and then counted as Slurm bills it, in units of what its partition \
+              \bills for one CPU: where Slurm bills more than was \
+              \asked for, the jobs can cost more than the budget, by that ratio at most."
+    readLimit number = maybe
+      (Left ("a number of core-hours is needed, finite and not negative, not `" <> number <> "'"))
+      Right
+      (readMaybe number >>= budgetLimit)
 
 -- | Same as 'hyperionOpts' but with added @--help@ option and wrapped
 -- into 'ParserInfo' (by adding program description).  This now can be
 -- used in 'execParser' from "Options.Applicative".
 opts :: Parser a -> ParserInfo (HyperionOpts a)
 opts programOpts = info (helper <*> hyperionOpts programOpts) fullDesc
+
+-- | Run the action with standard output, standard error and new files in UTF-8,
+-- whatever the environment says. A batch job often starts without a locale,
+-- and then writing any character beyond ASCII to the log would be an error.
+withUtf8 :: IO a -> IO a
+withUtf8 action = do
+  setLocaleEncoding utf8
+  hSetEncoding stdout utf8
+  hSetEncoding stderr utf8
+  action
 
 -- | 'hyperionMain' produces an @'IO' ()@ action that runs @hyperion@ and can be
 -- assigned to @main@. It performs the following actions
@@ -82,8 +117,9 @@ opts programOpts = info (helper <*> hyperionOpts programOpts) fullDesc
 --
 --      - Extracts 'Worker' from the rest of the command-line args.
 --      - Logs 'ServiceId' of the worker and the system environment to worker log file.
---      - Runs @'worker' (...) :: 'Process' ()@ that connects to the master and waits for a
---        'Hyperion.Remote.ShutDown' message (see 'worker' for details).
+--      - Runs @'runWorker' (...)@ that connects to the master and waits for a
+--        'Hyperion.Remote.ShutDown' message, or for the master to be gone (see
+--        'runWorker' for details).
 --        While waiting, the master can run computations on the node. Low-level
 --        functions for this are implemented in "Hyperion.Remote", and some
 --        higher-level functions in "Hyperion.HasWorkers"
@@ -94,18 +130,23 @@ hyperionMain
   -> HyperionStaticConfig
   -> (a -> Cluster ())
   -> IO ()
-hyperionMain programOpts mkHyperionConfig hyperionStaticConfig clusterProgram = withConcurrentOutput $
+hyperionMain programOpts mkHyperionConfig hyperionStaticConfig clusterProgram = withUtf8 $ withConcurrentOutput $
   execParser (opts programOpts) >>= \case
   HyperionWorker worker -> do
     Log.redirectToFile worker.workerLogFile
     Log.info "Starting service" worker.workerService
     Log.info "Environment" =<< getEnvironment
     let masterNodeId = serviceNodeId worker.workerService
-    runProcessLocalWithRT (hostNameStrategy hyperionStaticConfig)
+    end <- runProcessLocalWithRT (hostNameStrategy hyperionStaticConfig)
       (initWorkerRemoteTable hyperionStaticConfig (Just masterNodeId))
       (runWorker worker.workerService)
     logMemoryUsage
-  HyperionMaster args -> do
+    case end of
+      ToldToShutDown -> pure ()
+      -- A job that abandoned its computation is not to stand as
+      -- completed in Slurm's records.
+      MasterGone _   -> exitFailure
+  HyperionMaster limit args -> withBudget limit $ \budget -> do
     let hyperionConfig = mkHyperionConfig args
 
     -- If we recieve a SIGTERM or SIGINT signal, log it once and
@@ -120,7 +161,8 @@ hyperionMain programOpts mkHyperionConfig hyperionStaticConfig clusterProgram = 
     serverState <- newServerState
     withHyperionServer serverState $ \serverPort -> do
       (clusterEnv, hyperionExecutable) <-
-        newClusterEnv hyperionConfig hyperionStaticConfig serverState serverPort
+        newClusterEnv hyperionConfig hyperionStaticConfig budget serverState serverPort
+
       let
         programInfo = clusterEnv.clusterProgramInfo
         masterLogFile = programInfo.programLogDir <.> "log"
@@ -131,6 +173,7 @@ hyperionMain programOpts mkHyperionConfig hyperionStaticConfig clusterProgram = 
             Log.info "Program arguments" args
             Log.info "Using database" programInfo.programDatabase
             Log.info "Running server on port" serverPort
+            Log.info "Budget for Slurm jobs, in core-hours" (inCoreHours (limitAmount limit))
       Log.rawText "--------------------------------------------------------------------------------\n"
       logMasterInfo
       Log.info "Logging to" masterLogFile

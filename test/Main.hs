@@ -1,43 +1,104 @@
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase            #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
 
 module Main (main) where
 
+import Control.Concurrent                         (threadDelay)
+import Control.Concurrent.Async                   (Async, async, cancel, poll,
+                                                   wait, withAsync)
+import Control.Concurrent.MVar                    (MVar, newEmptyMVar, putMVar,
+                                                   takeMVar)
+import Control.Distributed.Process                (DiedReason (..), Process)
 import Control.Distributed.Process.Internal.Types (LocalProcessId (..),
                                                    NodeId (..), ProcessId (..),
                                                    SendPort (..),
                                                    SendPortId (..))
-import Control.Concurrent                         (threadDelay)
-import Control.Concurrent.Async                   (poll, wait, withAsync)
-import Control.Exception                          (bracket_, try)
+import Control.Distributed.Process.Node           qualified as Node
+import Control.Exception                          (ErrorCall (..), bracket_,
+                                                   finally, throwIO, try)
+import Control.Monad                              (forever)
+import Control.Monad.Catch                        qualified as Catch
 import Control.Monad.IO.Class                     (liftIO)
 import Control.Monad.Reader                       (ReaderT, ask, runReaderT)
+import Data.IORef                                 (newIORef, readIORef,
+                                                   writeIORef)
 import Data.List                                  (isInfixOf)
+import Data.Map.Strict                            qualified as Map
 import Data.Maybe                                 (isNothing)
+import Data.Set                                   qualified as Set
+import Data.Text                                  (Text)
+import Data.Text                                  qualified as T
+import Data.Time.Clock.POSIX                      (posixSecondsToUTCTime)
 import Database.SQLite.Simple                     qualified as Sql
+import Hyperion.Cluster                           (ProgramInfo (..),
+                                                   slurmWorkerLauncher)
 import Hyperion.Command                           (Worker (..),
                                                    hyperionWorkerCommand)
 import Hyperion.Database                          qualified as DB
+import Hyperion.Job                               (defaultPoolLauncher,
+                                                   timeForJobWorkerToConnect,
+                                                   workerLauncherWithRunCmd)
 import Hyperion.Main                              (HyperionOpts (..),
                                                    hyperionOpts)
 import Hyperion.OsPath                            (OsPath)
 import Hyperion.OsString                          (OsString, fromString,
                                                    toString)
 import Hyperion.ProgramId                         (ProgramId (..))
+import Hyperion.Remote                            (defaultHostNameStrategy,
+                                                   runProcessLocal)
+import Hyperion.Server                            (newServerState)
 import Hyperion.ServiceId                         (ServiceId (..))
-import Hyperion.Slurm.JobId                       (JobId (..))
+import Hyperion.Slurm.BillingWeights              (ScontrolError (..),
+                                                   billingPerCpuIn,
+                                                   parseBillingPerCpu,
+                                                   unweighted)
+import Hyperion.Slurm.Budget                      (Admission (..), Budget,
+                                                   BudgetExhausted (..),
+                                                   BudgetLimit,
+                                                   CoreSeconds (..),
+                                                   JobSize (..), Ledger (..),
+                                                   accountOnce, admission,
+                                                   budgetLimit, committed,
+                                                   emptyLedger, jobSize,
+                                                   limitAmount, newBudget,
+                                                   readLedger, submitWithin,
+                                                   withBudgetEvery)
+import Hyperion.Slurm.Command                     (CommandFailure (..),
+                                                   readCommandWithin)
+import Hyperion.Slurm.Environment                 (JobPeriod (..),
+                                                   jobPeriodFrom)
+import Hyperion.Slurm.JobId                       (JobId (..), JobNumber (..))
+import Hyperion.Slurm.Sacct                       (JobAccount (..),
+                                                   JobState (..),
+                                                   SacctError (..),
+                                                   parseJobAccounts)
 import Hyperion.Slurm.Sbatch                      (SbatchError (..),
                                                    SbatchOptions (..),
                                                    defaultSbatchOptions,
+                                                   sBatchOptionsParser,
                                                    sbatchCommand)
+import Hyperion.Slurm.Scancel                     (ScancelError (..), scancel)
+import Hyperion.TokenPool                         (newTokenPool)
 import Hyperion.Util                              (shellEsc)
-import Hyperion.Worker                            (Service (..))
+import Hyperion.Worker                            (Service (..), WorkerEnd (..),
+                                                   WorkerLauncher (..),
+                                                   emptyOnServiceExit,
+                                                   emptyStoreCancelAction,
+                                                   runWorker, withWorker)
+import Hyperion.WorkerCpuPool                     (WorkerAddr (..), newPool)
 import Hyperion.WorkerCommand                     (defaultWorkerCommand,
                                                    wrapWorkerCommand)
-import Network.Transport                          (EndPointAddress (..))
+import Hyperion.WorkerCpuPool                     (WorkerAddr (..), newPool)
+import Network.Transport                          (EndPointAddress (..),
+                                                   Transport, closeTransport)
+import Network.Transport.TCP                      qualified as NT
 import Options.Applicative                        (ParserResult (..),
                                                    defaultPrefs, execParserPure,
                                                    info)
-import System.Directory                           (getPermissions,
+import System.Directory                           (doesFileExist,
+                                                   getPermissions,
                                                    setOwnerExecutable,
                                                    setPermissions)
 import System.Environment                         (getEnv, setEnv)
@@ -46,9 +107,10 @@ import System.IO                                  (readFile')
 import System.IO.Temp                             (withSystemTempDirectory)
 import System.Process                             (readProcess)
 import System.Timeout                             (timeout)
-import Test.Tasty                                 (DependencyType (..),
+import Test.Tasty                                 (DependencyType (..), Timeout,
                                                    defaultMain,
                                                    dependentTestGroup,
+                                                   localOption, mkTimeout,
                                                    testGroup)
 import Test.Tasty.HUnit                           (assertBool, assertFailure,
                                                    testCase,
@@ -81,7 +143,7 @@ parseWorker :: [String] -> IO Worker
 parseWorker args =
   case execParserPure defaultPrefs (info (hyperionOpts (pure ())) mempty) args of
     Success (HyperionWorker worker) -> pure worker
-    Success (HyperionMaster ())     -> assertFailure "parsed as a master"
+    Success (HyperionMaster _ ())   -> assertFailure "parsed as a master"
     Failure failure                 -> assertFailure ("parse failed: " <> show failure)
     CompletionInvoked _             -> assertFailure "completion invoked"
 
@@ -157,9 +219,156 @@ insertAt time key val = DB.withConnection $ \conn -> Sql.execute conn
   "insert into hyperion_key_val (program_id, kv_map, key, val, created_at) values ('old', ?, ?, ?, ?)"
   (testMap, DB.JsonField key, DB.JsonField val, time)
 
--- Sequential: the sbatchCommand tests change PATH, which all tests share.
+-- | Runs the action with a stand-in @sacct@ first on @PATH@. It adds its
+-- arguments, one call per line, to @sacct-calls@ in the given directory and
+-- prints the lines last given to 'sacctSays', and ends with the exit code
+-- last given to 'sacctExits', at first 0. Beside it is a stand-in
+-- @scontrol@, which prints the lines last given to 'scontrolSays', at first
+-- one partition without billing weights.
+withFakeSacct :: FilePath -> IO a -> IO a
+withFakeSacct dir go = do
+  writeScript (dir </> "scontrol") [ "cat \"$(dirname \"$0\")/scontrol-output\"" ]
+  scontrolSays dir ["PartitionName=main AllowGroups=ALL TRES=cpu=16,mem=40000M,node=1,billing=16"]
+  writeScript (dir </> "sacct")
+    [ "echo \"$*\" >> \"$(dirname \"$0\")/sacct-calls\""
+    , "cat \"$(dirname \"$0\")/sacct-output\""
+    , "exit \"$(cat \"$(dirname \"$0\")/sacct-exit\")\""
+    ]
+  sacctSays dir []
+  sacctExits dir 0
+  path <- getEnv "PATH"
+  withPath (dir <> ":" <> path) go
+
+sacctSays :: FilePath -> [String] -> IO ()
+sacctSays dir = writeFile (dir </> "sacct-output") . unlines
+
+scontrolSays :: FilePath -> [String] -> IO ()
+scontrolSays dir = writeFile (dir </> "scontrol-output") . unlines
+
+sacctExits :: FilePath -> Int -> IO ()
+sacctExits dir = writeFile (dir </> "sacct-exit") . show
+
+-- | Runs the action with a stand-in @scancel@ first on @PATH@, which writes
+-- its arguments, one per line, to @cancelled@ in the given directory.
+withFakeScancel :: FilePath -> IO a -> IO a
+withFakeScancel dir go = do
+  writeScript (dir </> "scancel") ["printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/cancelled\""]
+  path <- getEnv "PATH"
+  withPath (dir <> ":" <> path) go
+
+-- | The jobs that the stand-in @scancel@ was last given, if it was run.
+cancelledIn :: FilePath -> IO (Maybe [String])
+cancelledIn dir = do
+  wasRun <- doesFileExist (dir </> "cancelled")
+  if wasRun then Just . lines <$> readFile' (dir </> "cancelled") else pure Nothing
+
+-- | The master's options, if its command line with the given arguments parses.
+parseMaster :: [String] -> Maybe BudgetLimit
+parseMaster options =
+  case execParserPure defaultPrefs (info (hyperionOpts (pure ())) mempty) ("master" : options) of
+    Success (HyperionMaster limit ()) -> Just limit
+    _                                 -> Nothing
+
+-- | A job of 4 CPUs for 2 hours: 8 core-hours at its time limit.
+eightCoreHours :: JobSize
+eightCoreHours = MkJobSize { cores = 4, timeLimit = 7200 }
+
+coreHours :: Integer -> CoreSeconds
+coreHours hours = MkCoreSeconds (hours * 3600)
+
+-- | A new budget of the given number of core-hours, whose jobs' accounts
+-- are read only when the test calls 'accountOnce'.
+budgetOf :: Double -> IO Budget
+budgetOf hours = maybe (assertFailure "not a limit") (`newBudget` unweighted) (budgetLimit hours)
+
+limitOf :: Double -> BudgetLimit
+limitOf hours = maybe (error "not a limit") id (budgetLimit hours)
+
+-- | A ledger with one job out, of 8 core-hours at its time limit.
+oneJobOut :: Ledger
+oneJobOut = emptyLedger
+  { unended = Map.singleton (MkJobNumber "1") MkJobSize { cores = 4, timeLimit = 7200 } }
+
+-- | Partitions as @scontrol show partition --oneliner@ prints them
+-- (shortened): three with billing weights, as on Expanse, and one without.
+expansePartitions :: Text
+expansePartitions = T.unlines
+  [ "PartitionName=shared AllowGroups=ALL Default=NO TRESBillingWeights=cpu=3600,mem=1800.00G,node=0"
+  , "PartitionName=preempt AllowGroups=ALL TRESBillingWeights=cpu=2880.00,mem=1440.00G,node=0"
+  , "PartitionName=gpu AllowGroups=ALL TRESBillingWeights=gres/gpu=3600,cpu=360.00,mem=37.40G,node=14400"
+  , "PartitionName=main AllowGroups=ALL TRES=cpu=16,mem=40000M,node=1,billing=16"
+  ]
+
+-- | Lets other threads run for a tenth of a second.
+pause :: IO ()
+pause = threadDelay 100000
+
+-- | A launcher of Slurm workers for a program @prog@ with the given budget.
+testLauncher :: Budget -> SbatchOptions -> IO (WorkerLauncher JobId)
+testLauncher budget opts = do
+  serverState <- newServerState
+  tokens <- newTokenPool Nothing
+  let programInfo = ProgramInfo
+        { programId       = ProgramId "prog"
+        , programDatabase = "/nowhere/db.sqlite"
+        , programLogDir   = "/nowhere/logs"
+        , programDataDir  = "/nowhere/data"
+        }
+  pure $ slurmWorkerLauncher Nothing defaultWorkerCommand "/bin/hyperion-exe"
+    serverState 0 tokens budget opts programInfo
+
+-- | Launches a worker for a service @svc@ and runs the action with its job.
+-- An exception of the type @e@, of the action or of the launcher, is returned.
+tryLaunchWorker :: Catch.Exception e => WorkerLauncher JobId -> (JobId -> Process a) -> IO (Either e a)
+tryLaunchWorker launcher go = runProcessLocal defaultHostNameStrategy $ Catch.try $
+  -- A plain selector: the field's type has a forall, which a dot cannot select.
+  withLaunchedWorker launcher Nothing (workerService (exampleWorker (ServiceId "svc") "w.log")) go
+
+-- | 'tryLaunchWorker', for an action that is to end without an exception.
+launchWorker :: WorkerLauncher JobId -> (JobId -> Process a) -> IO a
+launchWorker launcher go =
+  either (\(e :: Catch.SomeException) -> assertFailure (show e)) pure =<< tryLaunchWorker launcher go
+
+-- | A launcher whose worker runs in a thread, on another node of this
+-- program. The thread is put in the given variable.
+threadLauncher :: MVar (Async WorkerEnd) -> WorkerLauncher ()
+threadLauncher worker = WorkerLauncher
+  { withLaunchedWorker = \_ service go -> do
+      liftIO $ putMVar worker =<< async (runProcessLocal defaultHostNameStrategy (runWorker service))
+      go ()
+  , overrideToLogPath  = Nothing
+  , connectionTimeout  = Nothing
+  , onRemoteError      = \e _ -> Catch.throwM e
+  , storeCancelAction  = emptyStoreCancelAction
+  , onServiceExit      = emptyOnServiceExit
+  }
+
+-- | Runs a master on a node of its own. Once the master has its worker,
+-- it uses the worker as the first action says, and the second action is
+-- run with the transport of the master's node and the worker's thread.
+withMasterAndWorker :: Process () -> (Transport -> Async WorkerEnd -> IO a) -> IO a
+withMasterAndWorker useWorker go =
+  NT.createTransport (NT.defaultTCPAddr "127.0.0.1" "0") NT.defaultTCPParameters >>= \case
+    Left e -> assertFailure ("no transport for the master: " <> show e)
+    Right transport -> do
+      node <- Node.newLocalNode transport Node.initRemoteTable
+      workerVar <- newEmptyMVar
+      acquired <- newEmptyMVar
+      let master = Node.runProcess node $ withWorker (threadLauncher workerVar) $ \_ _ ->
+            liftIO (putMVar acquired ()) >> useWorker
+      withAsync master $ \_ -> do
+        takeMVar acquired
+        worker <- takeMVar workerVar
+        go transport worker `finally` cancel worker
+
+-- | Several tests wait for another thread. One that waits for ever fails
+-- after this time; a test takes well under a second.
+aHangFails :: Timeout
+aHangFails = mkTimeout (30 * 1000 * 1000)
+
+-- Sequential: several tests change PATH, which all tests share.
 main :: IO ()
-main = defaultMain $ dependentTestGroup "hyperion" AllFinish
+main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllFinish
   [ testGroup "hyperionWorkerCommand parses back into the same worker"
     [ testCase "log file in a job's log directory" $ do
         let worker = exampleWorker (ServiceId "gd")
@@ -186,16 +395,24 @@ main = defaultMain $ dependentTestGroup "hyperion" AllFinish
               opts = defaultSbatchOptions
                 { jobName        = Just "it's a job"
                 , chdir          = Just (fromString jobDir)
+                , exclude        = Just "exp-10-34"
                 , scriptPreamble = Just "echo pre; echo amble"
                 }
           jobId <- sbatchCommand opts (fromString printArgs) trickyArgs
-          jobId @?= JobId "42"
+          jobId @?= MkJobNumber "42"
           sbatchArgs <- lines <$> readFile' (dir </> "args")
           sbatchArgs @?=
             [ "--job-name", "it's a job", "-D", jobDir, "--nodes", "1"
-            , "--ntasks-per-node", "1", "--time", "24:00:00", "--no-requeue" ]
+            , "--ntasks-per-node", "1", "--time", "24:00:00", "--exclude", "exp-10-34"
+            , "--no-requeue" ]
           printed <- readProcess "sh" [dir </> "script"] ""
           lines printed @?= ["pre", "amble"] ++ map toString trickyArgs
+    , testCase "the command line gives the nodes to exclude, and the size that the budget counts" $
+        case execParserPure defaultPrefs (info sBatchOptionsParser mempty)
+               ["--exclude", "exp-10-34", "--nodes", "2", "--ntasks-per-node", "3", "--time", "00:01:30"] of
+          Success opts -> (opts.exclude, jobSize opts)
+            @?= (Just "exp-10-34", MkJobSize { cores = 6, timeLimit = 90 })
+          _ -> assertFailure "the options did not parse"
     , testCase "reports an sbatch that cannot be started as SbatchError" $
         withTestDir $ \dir -> withPath dir $ do
           outcome <- try @SbatchError (sbatchCommand defaultSbatchOptions "true" [])
@@ -252,6 +469,352 @@ main = defaultMain $ dependentTestGroup "hyperion" AllFinish
         assertBool (show details) $
           any ("USING INDEX hyperion_key_val_by_key (kv_map=? AND key=?)" `isInfixOf`) details
     ]
+  , dependentTestGroup "scancel" AllFinish
+    [ testCase "is given the job" $
+        withTestDir $ \dir -> do
+          writeScript (dir </> "scancel") ["printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/args\""]
+          path <- getEnv "PATH"
+          withPath (dir <> ":" <> path) $ scancel (MkJobNumber "41")
+          cancelled <- lines <$> readFile' (dir </> "args")
+          cancelled @?= ["41"]
+    , testCase "reports a failure as ScancelError" $
+        withTestDir $ \dir -> do
+          writeScript (dir </> "scancel") ["exit 1"]
+          path <- getEnv "PATH"
+          outcome <- try (withPath (dir <> ":" <> path) (scancel (MkJobNumber "41")))
+          case outcome of
+            Left (MkScancelError (MkJobNumber "41") (ExitedWith 1 _ _)) -> pure ()
+            _ -> assertFailure ("expected a ScancelError, got " <> show outcome)
+    ]
+  , testGroup "a Slurm command"
+    [ testCase "that does not end is stopped, and reported" $
+        withTestDir $ \dir -> do
+          writeScript (dir </> "hangs") ["exec sleep 20"]
+          outcome <- readCommandWithin 1 (dir </> "hangs") []
+          outcome @?= Left (NoAnswerWithin 1)
+    , testCase "that cannot be started is reported" $ do
+        outcome <- readCommandWithin 1 "/nowhere/sacct" []
+        case outcome of
+          Left (NotRun _) -> pure ()
+          _               -> assertFailure ("expected NotRun, got " <> show outcome)
+    ]
+  , testGroup "the period of a Slurm job"
+    [ testCase "is the start and the end that Slurm gives" $
+        jobPeriodFrom (Just "1797850261") (Just "1797850321")
+          @?= Just (MkJobPeriod (posixSecondsToUTCTime 1797850261) (posixSecondsToUTCTime 1797850321))
+    , testCase "is absent outside a Slurm job" $
+        jobPeriodFrom Nothing Nothing @?= Nothing
+    , testCase "is absent when a time cannot be read" $
+        jobPeriodFrom (Just "1797850261") (Just "soon") @?= Nothing
+    ]
+  , testGroup "sacct's accounts of jobs"
+    [ testCase "a completed job is billed by what was allocated to it" $
+        parseJobAccounts "30632|COMPLETED|114|main|billing=1,cpu=1,mem=2500M,node=1|billing=2,cpu=2,mem=5000M,node=1\n"
+          @?= Right (Map.singleton (MkJobNumber "30632")
+                MkJobAccount { state = Ended "COMPLETED", elapsed = 114, billing = 2, partition = "main" })
+    , testCase "a job cancelled before it started, with who cancelled it" $
+        parseJobAccounts "30636|CANCELLED by 1005|0|main|billing=1,cpu=1,mem=2500M,node=1|\n"
+          @?= Right (Map.singleton (MkJobNumber "30636")
+                MkJobAccount { state = Ended "CANCELLED", elapsed = 0, billing = 1, partition = "main" })
+    , testCase "a pending and a running job have not ended" $
+        parseJobAccounts
+          "7|PENDING|0|main|billing=4,cpu=4,node=1|\n8|RUNNING|5|main|billing=4,cpu=4,node=1|billing=8,cpu=8,node=1\n"
+          @?= Right (Map.fromList
+                [ (MkJobNumber "7", MkJobAccount { state = NotEnded, elapsed = 0, billing = 4, partition = "main" })
+                , (MkJobNumber "8", MkJobAccount { state = NotEnded, elapsed = 5, billing = 8, partition = "main" })
+                ])
+    , testCase "no lines, for jobs the accounting does not know" $
+        parseJobAccounts "" @?= Right Map.empty
+    , testCase "each of Slurm's states either has ended or has not" $
+        [ fmap (fmap (.state) . Map.elems)
+            (parseJobAccounts ("7|" <> word <> "|5|main|billing=4|billing=4"))
+        | word <- statesNotEnded ++ statesEnded
+        ] @?= map (const (Right [NotEnded])) statesNotEnded ++ map (Right . pure . Ended) statesEnded
+    , testCase "an unknown state is an error, not an ended job, and the error says which" $
+        case parseJobAccounts "8|RUNNING|5|main|billing=4|billing=4\n7|SPECIAL_EXIT|5|main|billing=4|billing=4\n" of
+          Left (SacctUnreadable "7|SPECIAL_EXIT|5|main|billing=4|billing=4" why)
+            | "unknown job state SPECIAL_EXIT" `isInfixOf` why -> pure ()
+          other -> assertFailure ("expected the line and its state, got " <> show other)
+    , testCase "a job without a billing figure is an error, not a free job" $
+        case parseJobAccounts "7|COMPLETED|5|main|cpu=4|cpu=4\n" of
+          Left (SacctUnreadable _ why) | "no billing figure" `isInfixOf` why -> pure ()
+          other -> assertFailure ("expected a line without a billing figure, got " <> show other)
+    , testCase "what a partition bills for a CPU is read from its weights, and is 1 without them" $
+        case parseBillingPerCpu expansePartitions of
+          Right weights -> map (billingPerCpuIn weights) ["shared", "preempt", "gpu", "main", "other"]
+            @?= [3600, 2880, 360, 1, 1]
+          Left e -> assertFailure (show e)
+    , testCase "a partition that bills nothing for a CPU counts by Slurm's figure as it is" $
+        fmap (`billingPerCpuIn` "gpu") (parseBillingPerCpu "PartitionName=gpu TRESBillingWeights=gres/gpu=3600,cpu=0\n")
+          @?= Right 1
+    , testCase "a weight of a CPU that is not a number is an error, not a weight of 1" $
+        case parseBillingPerCpu "PartitionName=shared TRESBillingWeights=cpu=many,mem=1G\n" of
+          Left (ScontrolUnreadable _ why) | "not a number" `isInfixOf` why -> pure ()
+          other -> assertFailure ("expected an unreadable weight, got " <> show other)
+    ]
+  , dependentTestGroup "the budget for Slurm jobs" AllFinish
+    [ testCase "--core-hours is a finite number, not negative, and 0 if it is left out" $
+        map (fmap limitAmount . parseMaster)
+          [ [], ["--core-hours", "100"], ["--core-hours", "0.5"], ["--core-hours=0"], ["--core-hours=-5"]
+          , ["--core-hours", "NaN"], ["--core-hours", "Infinity"], ["--core-hours", "1e999"]
+          , ["--core-hours", "0.0002"] ]
+          @?= [ Just 0, Just (coreHours 100), Just 1800, Just 0, Nothing, Nothing, Nothing, Nothing
+              , Just 0 ]
+    , testCase "a job that fits is admitted" $
+        admission (limitOf 20) oneJobOut (coreHours 12) @?= Admit
+    , testCase "a job that does not fit waits while a job is out" $
+        admission (limitOf 20) oneJobOut (coreHours 13) @?= Wait
+    , testCase "a job that does not fit waits while a job is being submitted" $
+        admission (limitOf 20) emptyLedger { submitting = coreHours 8 } (coreHours 13) @?= Wait
+    , testCase "a job that does not fit is refused when no job is out" $
+        admission (limitOf 20) emptyLedger { used = coreHours 8 } (coreHours 13) @?= Refuse
+    , testCase "a job counts at its time limit, then as Slurm bills it, then at what it used" $
+        withTestDir $ \dir -> withFakeSacct dir $ do
+          budget <- budgetOf 20
+          job <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
+          submitted <- readLedger budget
+          (committed submitted, submitted.used) @?= (coreHours 8, 0)
+          -- Slurm gave the job 8 CPUs for the 4 it asked for.
+          sacctSays dir ["7|RUNNING|60|main|billing=4,cpu=4,node=1|billing=8,cpu=8,node=1"]
+          unknownWhileRunning <- accountOnce budget
+          running <- readLedger budget
+          (committed running, running.used) @?= (coreHours 16, 0)
+          -- Half an hour on 8 CPUs.
+          sacctSays dir ["7|COMPLETED|1800|main|billing=4,cpu=4,node=1|billing=8,cpu=8,node=1"]
+          unknownWhenEnded <- accountOnce budget
+          ended <- readLedger budget
+          ended @?= emptyLedger { used = coreHours 4 }
+          (job, unknownWhileRunning, unknownWhenEnded) @?= (MkJobNumber "7", Set.empty, Set.empty)
+    , testCase "a job is counted in units of what its partition bills for a CPU" $
+        withTestDir $ \dir -> withFakeSacct dir $ do
+          weights <- either (assertFailure . show) pure (parseBillingPerCpu expansePartitions)
+          budget <- newBudget (limitOf 20) weights
+          _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
+          -- 4 CPUs with the memory of 6: billed like 6 CPUs.
+          sacctSays dir ["7|RUNNING|60|shared|billing=21600,cpu=4,mem=12G,node=1|billing=21600,cpu=4,mem=12G,node=1"]
+          _ :: Set.Set JobNumber <- accountOnce budget
+          running <- readLedger budget
+          (committed running, running.used) @?= (coreHours 12, 0)
+          -- Twenty minutes of it.
+          sacctSays dir ["7|COMPLETED|1200|shared|billing=21600,cpu=4,mem=12G,node=1|billing=21600,cpu=4,mem=12G,node=1"]
+          _ :: Set.Set JobNumber <- accountOnce budget
+          ended <- readLedger budget
+          ended @?= emptyLedger { used = coreHours 2 }
+    , testCase "a budget is not started when the partitions' weights cannot be read" $
+        withTestDir $ \dir -> withFakeSacct dir $ do
+          scontrolSays dir ["PartitionName=shared TRESBillingWeights=cpu=many"]
+          outcome <- try (withBudgetEvery 50000 (limitOf 10) (\_ -> assertFailure "it was started"))
+          case outcome :: Either ScontrolError () of
+            Left (ScontrolUnreadable _ _) -> pure ()
+            _ -> assertFailure ("expected unreadable weights, got " <> show outcome)
+    , testCase "a job that ends before it is first asked about is billed by what was allocated to it" $
+        withTestDir $ \dir -> withFakeSacct dir $ do
+          budget <- budgetOf 20
+          _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
+          -- Half an hour on the 8 CPUs that Slurm gave it for the 4 it asked for.
+          sacctSays dir ["7|COMPLETED|1800|main|billing=4,cpu=4,node=1|billing=8,cpu=8,node=1"]
+          _ :: Set.Set JobNumber <- accountOnce budget
+          ledger <- readLedger budget
+          ledger @?= emptyLedger { used = coreHours 4 }
+    , testCase "an accounting that fails, whatever it prints, changes no count" $
+        withTestDir $ \dir -> withFakeSacct dir $ do
+          budget <- budgetOf 20
+          _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
+          before <- readLedger budget
+          sacctSays dir ["7|COMPLETED|1800|main|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1"]
+          sacctExits dir 1
+          outcome <- try (accountOnce budget)
+          after <- readLedger budget
+          case outcome of
+            Left (SacctFailed (ExitedWith 1 _ _)) -> after @?= before
+            _ -> assertFailure ("expected a failed sacct, got " <> show outcome)
+    , testCase "a budget of 0 refuses every job, and needs no accounting" $
+        withTestDir $ \dir -> withFakeSacct dir $ do
+          sacctExits dir 1
+          outcome <- withBudgetEvery 50000 (limitOf 0) $ \budget ->
+            try (submitWithin budget eightCoreHours (assertFailure "the job was submitted"))
+          case outcome of
+            Left (MkBudgetExhausted { limit = 0, usedSoFar = 0, jobAtTimeLimit = 8 }) -> pure ()
+            _ -> assertFailure ("expected BudgetExhausted, got " <> show outcome)
+    , testCase "a budget is not started on an accounting that cannot be asked" $
+        withTestDir $ \dir -> withFakeSacct dir $ do
+          sacctExits dir 1
+          outcome <- try (withBudgetEvery 50000 (limitOf 10) (\_ -> assertFailure "it was started"))
+          case outcome :: Either SacctError () of
+            Left (SacctFailed (ExitedWith 1 _ _)) -> pure ()
+            _ -> assertFailure ("expected a failed sacct, got " <> show outcome)
+    , testCase "the accounting is asked again and again, also after it has failed" $
+        withTestDir $ \dir -> withFakeSacct dir $
+          withBudgetEvery 50000 (limitOf 10) $ \budget -> do
+            _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
+            secondSubmitted <- newIORef False
+            let submitSecond = writeIORef secondSubmitted True >> pure (MkJobNumber "8")
+            withAsync (submitWithin budget eightCoreHours submitSecond) $ \second -> do
+              -- The first job has ended after half an hour, and the
+              -- accounting fails for several rounds.
+              sacctSays dir ["7|COMPLETED|1800|main|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1"]
+              sacctExits dir 1
+              pause >> pause >> pause
+              submittedWhileItFails <- readIORef secondSubmitted
+              sacctExits dir 0
+              job <- wait second
+              (submittedWhileItFails, job) @?= (False, MkJobNumber "8")
+    , testCase "a job cancelled before it started costs nothing" $
+        withTestDir $ \dir -> withFakeSacct dir $ do
+          budget <- budgetOf 20
+          _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
+          sacctSays dir ["7|CANCELLED by 1005|0|main|billing=4,cpu=4,node=1|"]
+          _ :: Set.Set JobNumber <- accountOnce budget
+          ledger <- readLedger budget
+          ledger @?= emptyLedger
+    , testCase "the jobs out are asked about in one call, and one that is unknown stays at its time limit" $
+        withTestDir $ \dir -> withFakeSacct dir $ do
+          budget <- budgetOf 20
+          _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
+          _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "8"))
+          sacctSays dir ["8|COMPLETED|900|main|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1"]
+          unknown <- accountOnce budget
+          unknown @?= Set.singleton (MkJobNumber "7")
+          ledger <- readLedger budget
+          (committed ledger, ledger.used) @?= (coreHours 9, coreHours 1)
+          calls <- lines <$> readFile' (dir </> "sacct-calls")
+          calls @?=
+            ["--allocations --noheader --parsable2 --format JobIDRaw,State,ElapsedRaw,Partition,ReqTRES,AllocTRES --jobs 7,8"]
+    , testCase "with no job out, the accounting is not asked" $
+        withTestDir $ \dir -> withPath dir $ do
+          budget <- budgetOf 20
+          unknown <- accountOnce budget
+          unknown @?= Set.empty
+    , testCase "a job that does not fit is refused, and not submitted, when no job is out" $ do
+        budget <- budgetOf 6
+        outcome <- try (submitWithin budget eightCoreHours (assertFailure "the job was submitted"))
+        case outcome of
+          Left (MkBudgetExhausted { limit = 6, usedSoFar = 0, jobAtTimeLimit = 8 }) -> pure ()
+          _ -> assertFailure ("expected BudgetExhausted, got " <> show outcome)
+    , testCase "a job that does not fit waits for a job that is out, and is submitted when there is room" $
+        withTestDir $ \dir -> withFakeSacct dir $ do
+          budget <- budgetOf 10
+          _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
+          secondSubmitted <- newIORef False
+          let submitSecond = writeIORef secondSubmitted True >> pure (MkJobNumber "8")
+          withAsync (submitWithin budget eightCoreHours submitSecond) $ \second -> do
+            pause
+            submittedWhileFirstOut <- readIORef secondSubmitted
+            -- The first job ends after half an hour: 2 core-hours.
+            sacctSays dir ["7|COMPLETED|1800|main|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1"]
+            _ :: Set.Set JobNumber <- accountOnce budget
+            job <- wait second
+            (submittedWhileFirstOut, job) @?= (False, MkJobNumber "8")
+          ledger <- readLedger budget
+          (committed ledger, ledger.used, Map.keys ledger.unended)
+            @?= (coreHours 10, coreHours 2, [MkJobNumber "8"])
+    , testCase "a job that waited is refused if the jobs that were out leave no room" $
+        withTestDir $ \dir -> withFakeSacct dir $ do
+          budget <- budgetOf 10
+          _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
+          withAsync (try (submitWithin budget eightCoreHours (assertFailure "the job was submitted"))) $ \second -> do
+            pause
+            -- The first job ran to its time limit.
+            sacctSays dir ["7|TIMEOUT|7200|main|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1"]
+            _ :: Set.Set JobNumber <- accountOnce budget
+            outcome <- wait second
+            case outcome of
+              Left (MkBudgetExhausted { limit = 10, usedSoFar = 8, jobAtTimeLimit = 8 }) -> pure ()
+              _ -> assertFailure ("expected BudgetExhausted, got " <> show outcome)
+    , testCase "a submission that fails gives its room back" $ do
+        budget <- budgetOf 20
+        outcome <- try (submitWithin budget eightCoreHours (throwIO (ErrorCall "sbatch failed")))
+        ledger <- readLedger budget
+        (outcome, ledger) @?= (Left (ErrorCall "sbatch failed"), emptyLedger)
+    ]
+  , dependentTestGroup "the launcher of Slurm workers" AllFinish
+    [ testCase "names the job, counts it, and leaves it alone when its worker was used without error" $
+        withTestDir $ \dir -> withFakeSbatch dir $ withFakeScancel dir $ do
+          budget <- budgetOf 100
+          launcher <- testLauncher budget defaultSbatchOptions { jobName = Just "lab:island" }
+          job <- launchWorker launcher pure
+          sbatchArgs <- lines <$> readFile' (dir </> "args")
+          cancelled <- cancelledIn dir
+          ledger <- readLedger budget
+          (job, take 2 sbatchArgs, cancelled) @?= (JobId "42", ["--job-name", "lab:island-prog-svc"], Nothing)
+          -- The default options: 1 CPU for 24 hours.
+          ledger @?= emptyLedger
+            { unended = Map.singleton (MkJobNumber "42") MkJobSize { cores = 1, timeLimit = 86400 } }
+    , testCase "without a name in the options, names the job by the program and the service" $
+        withTestDir $ \dir -> withFakeSbatch dir $ do
+          budget <- budgetOf 100
+          launcher <- testLauncher budget defaultSbatchOptions
+          launchWorker launcher (\_ -> pure ())
+          sbatchArgs <- lines <$> readFile' (dir </> "args")
+          take 2 sbatchArgs @?= ["--job-name", "prog-svc"]
+    , testCase "cancels the job when the use of its worker ends in an error" $
+        withTestDir $ \dir -> withFakeSbatch dir $ withFakeScancel dir $ do
+          budget <- budgetOf 100
+          launcher <- testLauncher budget defaultSbatchOptions
+          outcome <- tryLaunchWorker launcher $ \_ ->
+            liftIO (throwIO (ErrorCall "the computation failed"))
+          cancelled <- cancelledIn dir
+          (outcome :: Either ErrorCall ()) @?= Left (ErrorCall "the computation failed")
+          cancelled @?= Just ["42"]
+    , testCase "reports the error of the worker's use, also if the job cannot be cancelled" $
+        withTestDir $ \dir -> withFakeSbatch dir $ do
+          writeScript (dir </> "scancel") ["exit 1"]
+          budget <- budgetOf 100
+          launcher <- testLauncher budget defaultSbatchOptions
+          outcome <- tryLaunchWorker launcher $ \_ ->
+            liftIO (throwIO (ErrorCall "the computation failed"))
+          (outcome :: Either ErrorCall ()) @?= Left (ErrorCall "the computation failed")
+    , testCase "submits no job that does not fit in the budget" $
+        withTestDir $ \dir -> withFakeSbatch dir $ do
+          budget <- budgetOf 12
+          launcher <- testLauncher budget defaultSbatchOptions
+          outcome <- tryLaunchWorker launcher (\_ -> pure ())
+          wasSubmitted <- doesFileExist (dir </> "args")
+          case outcome of
+            Left (MkBudgetExhausted { limit = 12, jobAtTimeLimit = 24 }) -> wasSubmitted @?= False
+            _ -> assertFailure ("expected BudgetExhausted, got " <> show outcome)
+    ]
+  , dependentTestGroup "a worker" AllFinish
+    [ testCase "ends when its master has no more use for it" $
+        withMasterAndWorker (pure ()) $ \_ worker -> do
+          end <- wait worker
+          end @?= ToldToShutDown
+    , testCase "stays while its master lives" $
+        withMasterAndWorker (liftIO (forever pause)) $ \_ worker -> do
+          pause >> pause >> pause
+          end <- poll worker
+          isNothing end @?= True
+    , testCase "ends when its master's node is gone" $
+        withMasterAndWorker (liftIO (forever pause)) $ \transport worker -> do
+          -- By now the worker has the master's word that it is
+          -- connected. (If it had not, it would try for 50 seconds, and
+          -- the test would fail by its time limit.)
+          pause
+          closeTransport transport
+          end <- wait worker
+          end @?= MasterGone DiedDisconnect
+    , testCase "starts programs that do not inherit its connections" $
+        withMasterAndWorker (liftIO (forever pause)) $ \_ _ -> do
+          pause
+          descriptors <- readProcess "ls" ["-l", "/proc/self/fd"] ""
+          let
+            inherited =
+              [ line
+              | line <- lines descriptors
+              , "socket:" `isInfixOf` line
+              , (descriptor, "->" : _) <- [splitAtArrow (words line)]
+              , descriptor `notElem` ["0", "1", "2"]
+              ]
+            splitAtArrow ws = case break (== "->") ws of
+              (before, rest) -> (last ("" : before), rest)
+          inherited @?= []
+    , testCase "has a limited time to connect when it is started inside a job" $ do
+        onNode <- workerLauncherWithRunCmd id "/nowhere" (\_ -> pure ())
+        onNode.connectionTimeout @?= Just timeForJobWorkerToConnect
+        pool <- newPool (Map.singleton (LocalHost "node") 1)
+        let onAnyNode = defaultPoolLauncher pool (Map.singleton (LocalHost "node") onNode) 1
+        onAnyNode.connectionTimeout @?= Just timeForJobWorkerToConnect
+    ]
   , testGroup "worker commands"
     [ testCase "defaultWorkerCommand runs the executable itself" $
         defaultWorkerCommand command @?= command
@@ -262,3 +825,8 @@ main = defaultMain $ dependentTestGroup "hyperion" AllFinish
   ]
   where
     command = ("/bin/bfss-exe", ["worker", "--logFile", "w.log"])
+    -- The fifteen states of @man sacct@, "JOB STATE CODES" (Slurm 23.11).
+    statesNotEnded = ["PENDING", "RUNNING", "SUSPENDED", "REQUEUED", "RESIZING"]
+    statesEnded =
+      [ "COMPLETED", "FAILED", "TIMEOUT", "CANCELLED", "NODE_FAIL", "PREEMPTED", "OUT_OF_MEMORY"
+      , "BOOT_FAIL", "DEADLINE", "REVOKED" ]

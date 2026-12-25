@@ -20,6 +20,7 @@ module Hyperion.Worker
   , withRemoteRunProcess
   , mkSerializableClosureProcess
   , runWorker
+  , WorkerEnd(..)
   , getMasterNodeId
   , registerMasterNodeId
   , getWorkerStaticConfig
@@ -34,7 +35,8 @@ import Control.Distributed.Process.Async   (AsyncResult (..), async, task, wait)
 import Control.Distributed.Process.Closure (SerializableDict (..))
 import Control.Distributed.Process.Node    qualified as Node
 import Control.Distributed.Static          (registerStatic, staticLabel)
-import Control.Exception                   (throwTo)
+import Control.Exception                   (IOException, throwTo)
+import Control.Monad                       (forM_)
 import Control.Monad.Catch                 (Exception, bracket, catch, throwM)
 import Control.Monad.Extra                 (whenM)
 import Control.Monad.Trans.Maybe           (MaybeT (..))
@@ -42,6 +44,7 @@ import Data.Binary                         (Binary)
 import Data.Constraint                     (Dict (..))
 import Data.Data                           (Typeable)
 import Data.Foldable                       (asum)
+import Data.Maybe                          (mapMaybe)
 import Data.Rank1Dynamic                   (toDynamic)
 import Data.Time.Clock                     (NominalDiffTime)
 import GHC.Generics                        (Generic)
@@ -55,6 +58,19 @@ import Hyperion.Util                       (decodeBinaryFromBase64,
                                             encodeBinaryToBase64,
                                             nominalDiffTimeToMicroseconds,
                                             tryLogException)
+import System.Directory                    (listDirectory)
+import System.Posix.IO                     (FdOption (CloseOnExec), setFdOption,
+                                            stdError)
+import Text.Read                           (readMaybe)
+
+-- | Why a worker ended.
+data WorkerEnd
+  = -- | Its master had no more use for it.
+    ToldToShutDown
+    -- | Its master's node was gone, with what the worker was told of
+    -- it. What the worker was computing is abandoned.
+  | MasterGone DiedReason
+  deriving stock (Eq, Show)
 
 data RemoteError = RemoteError ServiceId RemoteErrorType
   deriving (Show, Exception)
@@ -84,7 +100,7 @@ data WorkerLauncher j = WorkerLauncher
     -- | Timeout for the worker to connect. If the worker is launched
     -- into a Slurm queue, it may take a very long time to connect. In
     -- that case, it is recommended to set 'connectionTimeout' =
-    -- 'Nothing'.
+    -- 'Nothing'. It does not limit how long the worker is used.
   , connectionTimeout  :: Maybe NominalDiffTime
     -- | A handler for 'RemoteError's.  'onRemoteError' can do things
     -- like blocking before rerunning the remote process, or simply
@@ -148,11 +164,15 @@ emptyOnServiceExit _ = pure ()
 --
 -- Repeatedly (at most 5 times) send our own 'WorkerInfo' to a master
 -- node until it replies 'Connected' (timeout 10 seconds for each
--- attempt).  Then wait for a 'ShutDown' signal.
+-- attempt).  Then wait for a 'ShutDown' signal, or for the master's
+-- node to be gone: the master has ended without a 'ShutDown', or the
+-- connection to it is lost, and then nothing can reach this worker
+-- any more. In both cases the worker ends, and with it whatever it is
+-- running; the result says which it was.
 --
 -- While waiting, other processes will be run in a different thread,
 -- invoked by master through our 'NodeId'.
-runWorker :: Service -> Process ()
+runWorker :: Service -> Process WorkerEnd
 runWorker service = do
   selfNodeId <- getSelfNode
   (controlSendPort, controlReceivePort) <- newChan
@@ -166,10 +186,35 @@ runWorker service = do
   runMaybeT (asum (replicate 5 (MaybeT connectToMaster))) >>= \case
     Just Connected -> do
       Log.text "Successfully connected to master."
-      receiveChan controlReceivePort >>= \case
-        Connected -> Log.throwError "Unexpected 'Connected' received."
-        ShutDown  -> Log.text "Shutting down."
+      liftIO keepOpenFilesFromPrograms
+      _ :: MonitorRef <- monitorNode (serviceNodeId service)
+      receiveWait
+        [ matchChan controlReceivePort $ \case
+            Connected -> Log.throwError "Unexpected 'Connected' received."
+            ShutDown  -> Log.text "Shutting down." >> pure ToldToShutDown
+        , match $ \(NodeMonitorNotification _ _ reason) -> do
+            Log.info "The master is gone. Shutting down" reason
+            pure (MasterGone reason)
+        ]
     _ -> Log.text "Couldn't connect to master" >> die ()
+
+-- | Programs that this process starts from now on do not inherit the
+-- files and connections it has open, other than standard input, output
+-- and error.
+--
+-- The connection that this worker opened to its master would otherwise
+-- stay open for as long as a program it started runs, also when the
+-- worker itself is dead, and the master would not learn of the death
+-- until then. Connections opened later are not covered: call this once
+-- the worker is connected.
+keepOpenFilesFromPrograms :: IO ()
+keepOpenFilesFromPrograms = do
+  descriptors <- mapMaybe readMaybe <$> listDirectory "/dev/fd"
+  forM_ (filter (> stdError) descriptors) $ \descriptor ->
+    setFdOption descriptor CloseOnExec True
+      -- It has been closed since it was listed, as the one that read
+      -- the list has.
+      `catch` \(_ :: IOException) -> pure ()
 
 -- | receiveChan with an optional timeout
 receiveChanMaybeTimeout

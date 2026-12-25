@@ -24,6 +24,66 @@ Installation and Running
 
 - Run an example computation: (TODO)
   
+Budget for Slurm jobs
+---------------------
+
+A master is started with `--core-hours NUMBER`: the budget for the
+Slurm jobs it submits, in core-hours. The default is 0: a master
+started without the option runs, and stops with the error
+`BudgetExhausted` if it tries to submit a job.
+
+- A job counts at its time limit from the moment it is to be submitted
+  until Slurm's accounting says it has ended, and from then on at the
+  time it ran. So the budget also limits how many jobs are out at once.
+- A job that does not fit waits for the jobs that are out, and is
+  submitted when they have left room for it. If none is out and it
+  still does not fit, the master stops with the error
+  `BudgetExhausted`. Nothing is cancelled.
+- A job is counted as Slurm bills it: by the `billing` figure of the
+  job in `sacct`, in units of what the job's partition bills for one
+  CPU, times the time. That is the CPUs allocated to the job, or more
+  where the cluster also bills for other resources (memory beyond a
+  CPU's share). The partitions' weights are read once from
+  `scontrol show partition`; a partition without weights bills 1 for a
+  CPU. Before Slurm has the job, the CPUs it asks for stand in. Where Slurm allocates more than a job asks for
+  (whole cores, whole nodes), the jobs let in by the smaller figure can
+  together cost more than the budget, by at most the ratio of the two.
+  The master then logs a warning, and further jobs wait as above.
+- A master with a budget needs `sacct`: it asks it once before it
+  submits anything, and every 30 seconds about the jobs that are out. While
+  `sacct` gives no answer, no job counts as ended and launches wait.
+- Every job is submitted with `--no-requeue`: Slurm does not put a
+  job back in the queue by itself.
+- The count is per program: a master that is started again, also on the
+  database of an earlier one, starts from zero.
+
+See `Hyperion.Slurm.Budget`.
+
+A running job does not outlive its master
+-----------------------------------------
+
+A worker watches the node of its master. When the master ends, however
+it ends (a reboot of its machine included), or the connection to it is
+lost, the worker ends at once, and with it its Slurm job and whatever
+the job was computing; the job is `FAILED` in Slurm's records. Only a
+master whose machine goes down without closing its connections is
+noticed late: after the kernel's TCP keep-alive time, about two hours
+by default on Linux.
+
+A job that is still in the queue when its master ends stays there.
+When it starts, it tries to connect for 50 seconds and then ends.
+
+A worker that is lost
+---------------------
+
+A worker started inside a job, on a node the job holds, has five minutes to
+connect (`Hyperion.Job.timeForJobWorkerToConnect`), and then the use of it ends
+in a `WorkerConnectionTimeout`. A worker in a Slurm queue may take as long as
+it needs. The time that a connected worker is used has no limit.
+
+A worker that dies is noticed when its connection to its master closes. The
+programs it has started do not hold that connection open.
+
 Documentation
 -------------
 

@@ -1,5 +1,6 @@
 {-# LANGUAGE DeriveAnyClass      #-}
 {-# LANGUAGE DerivingStrategies  #-}
+{-# LANGUAGE LambdaCase          #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings   #-}
 {-# LANGUAGE RecordWildCards     #-}
@@ -11,7 +12,7 @@ module Hyperion.Cluster where
 import Control.Distributed.Process      (Process)
 import Control.Distributed.Process.Node (initRemoteTable)
 import Control.Lens                     (lens)
-import Control.Monad.Catch              (MonadCatch, try)
+import Control.Monad.Catch              (MonadCatch, bracketOnError, try)
 import Control.Monad.IO.Class           (MonadIO, liftIO)
 import Control.Monad.Reader             (MonadReader, ReaderT, asks, runReaderT)
 import Data.Aeson                       (FromJSON, ToJSON)
@@ -43,6 +44,9 @@ import Hyperion.ServiceId               (ServiceId, serviceIdToOsString,
 import Hyperion.Slurm                   (JobId (..), SbatchError,
                                          SbatchOptions (..), sbatchCommand)
 import Hyperion.Slurm                   qualified as Slurm
+import Hyperion.Slurm.Budget            (Budget, jobSize, submitWithin)
+import Hyperion.Slurm.JobId             (JobNumber, jobNumberText)
+import Hyperion.Slurm.Scancel           (ScancelError, scancel)
 import Hyperion.Static                  (Static (..))
 import Hyperion.TokenPool               (TokenPool, newTokenPool, withToken)
 import Hyperion.Util                    (emailError, retryExponential,
@@ -246,8 +250,14 @@ dbConfigFromProgramInfo pInfo = do
 --       from the values in 'HyperionConfig' and 'programId'.
 --     * 'slurmWorkerLauncher' is used for 'clusterWorkerLauncher'
 --     * 'clusterDatabaseRetries' is set to 'defaultDBRetries'.
-newClusterEnv :: HyperionConfig -> HyperionStaticConfig -> ServerState -> Int -> IO (ClusterEnv, OsPath)
-newClusterEnv HyperionConfig{..} clusterStaticConfig serverState holdPort = do
+newClusterEnv
+  :: HyperionConfig
+  -> HyperionStaticConfig
+  -> Budget      -- ^ For the Slurm jobs that the program submits
+  -> ServerState
+  -> Int
+  -> IO (ClusterEnv, OsPath)
+newClusterEnv HyperionConfig{..} clusterStaticConfig budget serverState holdPort = do
   programId    <- newProgramId
   hyperionExec <- maybe
     (savedExecutable execDir (programIdToOsString programId))
@@ -259,7 +269,7 @@ newClusterEnv HyperionConfig{..} clusterStaticConfig serverState holdPort = do
   sbatchTokenPool <- newTokenPool maxSlurmJobs
   let clusterJobOptions = defaultSbatchOptions { Slurm.chdir = Just jobDir }
       clusterProgramInfo = ProgramInfo {..}
-      clusterWorkerLauncher = slurmWorkerLauncher emailAddr clusterStaticConfig.workerCommand hyperionExec serverState holdPort sbatchTokenPool
+      clusterWorkerLauncher = slurmWorkerLauncher emailAddr clusterStaticConfig.workerCommand hyperionExec serverState holdPort sbatchTokenPool budget
       clusterDatabaseRetries = defaultDBRetries
   clusterDatabasePool <- DB.newDefaultPool programDatabase
   clusterLockMap <- newLockMap
@@ -281,10 +291,13 @@ slurmWorkerLauncher
   -> ServerState     -- ^ ServerState used by the Server
   -> Int             -- ^ Port used by the Server (needed for error messages)
   -> TokenPool       -- ^ TokenPool for throttling the number of submitted jobs
-  -> SbatchOptions
+  -> Budget          -- ^ The limit on what the submitted jobs may cost
+  -> SbatchOptions   -- ^ The job's options. Its name is @jobName@ of the
+                     -- options, if given, then the program's id and
+                     -- the service's id, joined by @-@.
   -> ProgramInfo
   -> WorkerLauncher JobId
-slurmWorkerLauncher emailAddr workerCommand hyperionExec serverState holdPort sbatchTokenPool opts progInfo =
+slurmWorkerLauncher emailAddr workerCommand hyperionExec serverState holdPort sbatchTokenPool budget opts progInfo =
   WorkerLauncher {..}
   where
     connectionTimeout = Nothing
@@ -315,29 +328,45 @@ slurmWorkerLauncher emailAddr workerCommand hyperionExec serverState holdPort sb
       go
 
     withLaunchedWorker :: forall b . Maybe (ServiceId -> OsPath) -> Service -> (JobId -> Process b) -> Process b
-    withLaunchedWorker serviceIdToLogPath service goJobId = withToken sbatchTokenPool $ do
-      jobId <- liftIO $
-        -- Repeatedly run sbatch, with exponentially increasing time
-        -- intervals between failures. Email the user on each failure
-        -- (see logSbatchError). We do not allow an SbatchError to
+    withLaunchedWorker serviceIdToLogPath service goJobId = withToken sbatchTokenPool $
+      -- A worker that was used without an error has been told to shut
+      -- down, and its job ends by itself. After an error the job may
+      -- still be in the queue, or running, and is cancelled. (If this
+      -- program ends without getting here, its workers end by
+      -- themselves: see 'Hyperion.Worker.runWorker'.)
+      bracketOnError (liftIO submit) (liftIO . cancelJob) (goJobId . JobId . jobNumberText)
+      where
+        -- A failure to cancel is logged and not thrown: the error that
+        -- is being handled is the one to report.
+        cancelJob :: JobNumber -> IO ()
+        cancelJob job = try (scancel job) >>= \case
+          Right ()                 -> Log.info "Cancelled job" job
+          Left (e :: ScancelError) -> Log.err e
+        -- Waits for room in the budget, or throws 'BudgetExhausted',
+        -- which is not retried. Then repeatedly run sbatch, with
+        -- exponentially increasing time intervals between
+        -- failures. Email the user on each failure (see
+        -- logSbatchError). We do not allow an SbatchError to
         -- propagate up from here because there is no obvious way to
         -- recover. TODO: maybe use the Server?
-        retryExponential (try @IO @SbatchError) logSbatchError $
-        sbatchCommand opts' cmd args
-      goJobId jobId
-      where
+        submit =
+          submitWithin budget (jobSize opts') $
+          retryExponential (try @IO @SbatchError) logSbatchError $
+          sbatchCommand opts' cmd args
         progId = programId progInfo
         defaultToLogPath serviceId = programLogDir progInfo </> serviceIdToOsString serviceId <.> "log"
         logFile = fromMaybe defaultToLogPath serviceIdToLogPath service.serviceId
         opts' = opts
-          { jobName = Just $ programIdToOsString progId <> "-" <> serviceIdToOsString service.serviceId
+          { jobName = Just $ maybe "" (<> "-") opts.jobName
+              <> programIdToOsString progId <> "-" <> serviceIdToOsString service.serviceId
           }
         (cmd, args) = workerCommand $ hyperionWorkerCommand hyperionExec service logFile
         logSbatchError e = do
           Log.err e
           emailAlertUser (e, progInfo, service)
 
-    -- TODO: Call scancel on the job as well?
+    -- Cancelling the service throws in the thread that uses the
+    -- worker, and 'withLaunchedWorker' then cancels the job.
     storeCancelAction :: ServiceId -> JobId -> IO () -> Process ()
     storeCancelAction serviceId _ cancelService =
       Server.storeCancelAction serverState serviceId cancelService

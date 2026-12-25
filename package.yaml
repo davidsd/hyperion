@@ -77,18 +77,23 @@ tests:
     dependencies:
       - async
       - base
+      - containers
       - directory
       - distributed-process
+      - exceptions
       - filepath
       - hyperion
       - mtl
       - network-transport
+      - network-transport-tcp
       - optparse-applicative
       - process
       - sqlite-simple
       - tasty
       - tasty-hunit
       - temporary
+      - text
+      - time
     ghc-options: -threaded
 
 executables:

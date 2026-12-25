@@ -11,6 +11,7 @@ module Hyperion.Job where
 
 import Control.Distributed.Process (Process, spawnLocal)
 import Control.Lens                (lens)
+import Control.Monad               (void, when)
 import Control.Monad.Catch         (throwM, try)
 import Control.Monad.IO.Class      (MonadIO, liftIO)
 import Control.Monad.Reader        (ReaderT, asks, local, runReaderT)
@@ -19,7 +20,8 @@ import Control.Monad.Trans.Cont    (ContT (..), evalContT)
 import Data.Binary                 (Binary)
 import Data.Map                    (Map)
 import Data.Map                    qualified as Map
-import Data.Maybe                  (catMaybes)
+import Data.Maybe                  (catMaybes, isNothing)
+import Data.Time.Clock             (NominalDiffTime)
 import Data.Typeable               (Typeable)
 import Hyperion.Cluster            (Cluster, ClusterEnv (..),
                                     HasProgramInfo (..), ProgramInfo (..),
@@ -72,7 +74,8 @@ import Hyperion.WorkerCpuPool      qualified as WCP
 --       the resources available to the job and launches a worker on that node.
 --       That worker is then allowed to use the allocated number of CPUs.
 --       Thanks to 'jobTaskLauncher', 'Job' is an instance of 'Hyperion.Remote.HasWorkers' and
---       we can use functions such as 'Hyperion.Remote.remoteEval'.
+--       we can use functions such as 'Hyperion.Remote.remoteEval',
+--     * when the job started and when @SLURM@ ends it ('jobPeriod').
 --
 -- The common usecase is that the 'Job' computation is spawned from a 'Cluster'
 -- calculation on login node via, e.g., 'remoteEvalJob' (which acquires job
@@ -103,6 +106,9 @@ data JobEnv = JobEnv
   , jobWorkerCpuPool     :: WorkerCpuPool
     -- | A collection of WorkerLauncher's, one for each node
   , jobWorkerLauncherMap :: LauncherMap
+    -- | When the Slurm job started and when it ends, if the job runs in
+    -- Slurm and Slurm says
+  , jobPeriod            :: Maybe Slurm.JobPeriod
   }
 
 instance HasProgramInfo JobEnv where
@@ -141,6 +147,13 @@ type Job = ReaderT JobEnv Process
 setTaskCpus :: NumCPUs -> JobEnv -> JobEnv
 setTaskCpus n cfg = cfg { jobTaskCpus = n }
 
+-- | How long a worker started on a node of a running job may take to
+-- connect. It waits in no queue, so one that takes longer is lost, and
+-- without a limit the job would wait for it until its own end. A program
+-- on a slow file system can take minutes to load.
+timeForJobWorkerToConnect :: NominalDiffTime
+timeForJobWorkerToConnect = 5 * 60
+
 -- | Given a 'WorkerCpuPool', a collection of 'WorkerLauncher's for
 -- several noeds, and a number of CPU's, define a withLaunchedWorker
 -- that determines which node has the available resources (and is
@@ -155,7 +168,7 @@ defaultPoolLauncher workerCpuPool launcherMap nCpus = WorkerLauncher
       WCP.withWorkerAddr workerCpuPool nCpus $ \addr ->
       withLaunchedWorker (launcherMap Map.! addr) serviceIdToLogPath service goJobId
   , overrideToLogPath = Nothing
-  , connectionTimeout = Nothing
+  , connectionTimeout = Just timeForJobWorkerToConnect
   , onRemoteError     = \e _ -> throwM e
   , storeCancelAction = emptyStoreCancelAction
   , onServiceExit     = emptyOnServiceExit
@@ -177,6 +190,10 @@ runJobSlurm programInfo go = do
   dbConfig <- liftIO $ dbConfigFromProgramInfo programInfo
   nodes <- liftIO WCP.getSlurmAddrs
   nodeCpus <- liftIO Slurm.getNTasksPerNode
+  period <- liftIO Slurm.lookupJobPeriod
+  when (isNothing period) $ Log.warn
+    "Slurm does not say when this job ends, so its computation has no deadline"
+    ("SLURM_JOB_START_TIME, SLURM_JOB_END_TIME" :: String)
   maybeLogFile <- Log.getLogFile
   staticConfig <- getWorkerStaticConfig
   let
@@ -201,6 +218,7 @@ runJobSlurm programInfo go = do
         , jobStaticConfig      = staticConfig
         , jobWorkerCpuPool     = workerCpuPool
         , jobWorkerLauncherMap = launcherMap
+        , jobPeriod            = period
         }
     runReaderT go cfg
 
@@ -228,7 +246,7 @@ runJobLocal staticConfig programInfo go =
     localLauncher = WorkerLauncher
       -- TODO: redirect logs if overrideToLogPath is specified?
       { withLaunchedWorker = \_ service goJobId -> do
-          _ <- spawnLocal (runWorker service)
+          _ <- spawnLocal (void (runWorker service))
           goJobId (JobName (serviceIdToText service.serviceId))
       , overrideToLogPath = Nothing
       , connectionTimeout = Nothing
@@ -245,6 +263,7 @@ runJobLocal staticConfig programInfo go =
     , jobStaticConfig      = staticConfig
     , jobWorkerCpuPool     = workerCpuPool
     , jobWorkerLauncherMap = Map.singleton (WCP.LocalHost "localhost") localLauncher
+    , jobPeriod            = Nothing
     }
 
 -- | Run the 'Job' locally in 'IO' with dummy settings for the
@@ -254,7 +273,7 @@ runJobLocal' :: Job a -> IO a
 runJobLocal' = runJobLocal defaultHyperionStaticConfig dummyProgramInfo
 
 -- | 'WorkerLauncher' that uses the supplied command runner to launch
--- workers.  Sets 'connectionTimeout' to 'Nothing'. Uses the
+-- workers. They have 'timeForJobWorkerToConnect'. Uses the
 -- 'ServiceId' supplied to 'withLaunchedWorker' to construct 'JobId'
 -- (through 'JobName').  The supplied 'OsPath' is used as log
 -- directory for the worker, with the log file name derived from
@@ -278,7 +297,7 @@ workerLauncherWithRunCmd workerCommand logDir runCmd = liftIO $ do
         runCmd $ workerCommand $ hyperionWorkerCommand hyperionExec service logFile
         goJobId jobId
     , overrideToLogPath = Nothing
-    , connectionTimeout = Nothing
+    , connectionTimeout = Just timeForJobWorkerToConnect
     , onRemoteError     = \e _ -> throwM e
     , storeCancelAction = emptyStoreCancelAction
     , onServiceExit     = emptyOnServiceExit
@@ -322,7 +341,8 @@ workerLauncherWithRunCmd workerCommand logDir runCmd = liftIO $ do
 --
 -- If nodeLauncherTimeoutRetries is specified, we retry setting up the
 -- node launcher the given number of times, applying the given timeout
--- each time.
+-- each time. Otherwise the utility worker has 'timeForJobWorkerToConnect',
+-- and there is no retry.
 withNodeLauncher
   :: NodeLauncherConfig
   -> WorkerAddr
@@ -334,8 +354,9 @@ withNodeLauncher cfg addr' go = case addr' of
       workerLauncherWithRunCmd staticCfg.workerCommand cfg.nodeLogDir
       (liftIO . WCP.remoteRunCmd addr staticCfg.commandTransport)
     let
-      remoteLauncherWithTimeout = remoteLauncher
-        { connectionTimeout = fmap fst staticCfg.nodeLauncherTimeoutRetries }
+      remoteLauncherWithTimeout = case staticCfg.nodeLauncherTimeoutRetries of
+        Just (connectTime, _) -> remoteLauncher { connectionTimeout = Just connectTime }
+        Nothing               -> remoteLauncher
       maybeTimeoutRetry = case staticCfg.nodeLauncherTimeoutRetries of
         Just (_, n) -> retryRepeated n (try @Process @WorkerConnectionTimeout)
         Nothing     -> id

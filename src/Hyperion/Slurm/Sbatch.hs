@@ -20,10 +20,10 @@ import Data.Time.Clock         (NominalDiffTime)
 import Hyperion.Log            qualified as Log
 import Hyperion.OsPath         (OsPath, takeDirectory)
 import Hyperion.OsString       (OsString, fromString, showOs, toString)
-import Hyperion.Slurm.JobId    (JobId (..))
+import Hyperion.Slurm.JobId    (JobNumber (..))
 import Hyperion.Util           (day, hour, minute, shellEsc)
 import Options.Applicative     (ReadM, auto, eitherReader, help, long, metavar,
-                                option, short, strOption, switch, value)
+                                option, short, strOption, value)
 import Options.Applicative     qualified as Applicative
 import System.Directory.OsPath (createDirectoryIfMissing)
 import System.Exit             (ExitCode (..))
@@ -44,7 +44,9 @@ data SbatchError = SbatchError
 -- options, so see @man sbatch@ for details.
 data SbatchOptions = SbatchOptions
   {
-  -- | Job name (\"--job-name\")
+  -- | Job name (\"--job-name\"). For the jobs that hyperion names itself
+  -- (see 'Hyperion.Cluster.slurmWorkerLauncher') this is the start of the
+  -- name.
     jobName        :: Maybe OsString
   -- | Working directory for the job (\"--D\")
   , chdir          :: Maybe OsPath
@@ -70,8 +72,8 @@ data SbatchOptions = SbatchOptions
   , account        :: Maybe OsString
   -- | (\"--qos")
   , qos            :: Maybe OsString
-  -- | (\"--no-requeue")
-  , noRequeue      :: Bool
+  -- | Nodes that the job must not get (\"--exclude")
+  , exclude        :: Maybe OsString
   -- | Shell code put, as is, in the sbatch script before the command.
   -- Separate several commands with newlines or @;@.
   , scriptPreamble :: Maybe OsString
@@ -94,7 +96,7 @@ defaultSbatchOptions = SbatchOptions
   , constraint      = Nothing
   , account         = Nothing
   , qos             = Nothing
-  , noRequeue       = True
+  , exclude         = Nothing
   , scriptPreamble   = Nothing
   }
 
@@ -102,7 +104,9 @@ defaultSbatchOptions = SbatchOptions
 sBatchOptionArgs :: SbatchOptions -> [OsString]
 sBatchOptionArgs opts =
   concat [ [opt, val] | (opt, Just val) <- optPairs ]
-  ++ [ "--no-requeue" | opts.noRequeue ]
+  -- A job that Slurm puts back in the queue starts a worker that its
+  -- master no longer waits for, and the budget cannot follow it.
+  ++ ["--no-requeue"]
   where
     optPairs =
       [ ("--job-name",        opts.jobName)
@@ -120,6 +124,7 @@ sBatchOptionArgs opts =
       , ("--constraint",      opts.constraint)
       , ("--account",         opts.account)
       , ("--qos",             opts.qos)
+      , ("--exclude",         opts.exclude)
       ]
 
 -- | Parse command-line options for sbatch, see https://slurm.schedmd.com/sbatch.html#SECTION_OPTIONS
@@ -143,7 +148,7 @@ sBatchOptionsParser = do
   constraint <- optional $ strOption $ short 'C' <> long "constraint" <> metavar "STRING"
   account <- optional $ strOption $ short 'A' <> long "account" <> metavar "STRING"
   qos <- optional $ strOption $ short 'q' <> long "qos" <> metavar "STRING"
-  noRequeue <- switch $ long "no-requeue"
+  exclude <- optional $ strOption $ short 'x' <> long "exclude" <> metavar "STRING"
   scriptPreamble <- optional $ strOption $ long "script-preamble" <> metavar "STRING"
     <> help "Shell code to run in the batch script before the command, as is; \
             \separate several commands with ';' (e.g. 'module load gcc; module load openmpi')"
@@ -169,14 +174,14 @@ sBatchOptionsParser = do
         (fromIntegral <$> dhms)
         [day, hour, minute, 1]
 
-sbatchOutputParser :: Attoparsec.Parser JobId
-sbatchOutputParser = JobId <$> ("Submitted batch job " *> takeWhile1 (not . isSpace) <* "\n")
+sbatchOutputParser :: Attoparsec.Parser JobNumber
+sbatchOutputParser = MkJobNumber <$> ("Submitted batch job " *> takeWhile1 (not . isSpace) <* "\n")
 
 -- | Runs @sbatch@ on a batch file with options pulled from 'SbatchOptions' and
 -- script given as the 'OsPath' input parameter. @sbatch@ runs without a shell
 -- and reads the script, as is, from stdin. If @sbatch@ cannot be started or
 -- fails then throws 'SbatchError'.
-sbatchScript :: SbatchOptions -> OsPath -> IO JobId
+sbatchScript :: SbatchOptions -> OsPath -> IO JobNumber
 sbatchScript opts script = do
   mapM_ (createDirectoryIfMissing True) $
     catMaybes [ chdir opts
@@ -225,5 +230,5 @@ formatRuntime t = padNum h <> ":" <> padNum m <> ":" <> padNum s
 -- @sbatch@ script via 'sbatchScript'. The command is a single program, not
 -- shell code, and the arguments reach it as they are: the shell expands
 -- nothing in them. If 'sbatch' fails then throws 'SbatchError'.
-sbatchCommand :: SbatchOptions -> OsPath -> [OsString] -> IO JobId
+sbatchCommand :: SbatchOptions -> OsPath -> [OsString] -> IO JobNumber
 sbatchCommand opts cmd args = sbatchScript opts (shellEsc cmd args)

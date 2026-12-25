@@ -156,9 +156,16 @@ runProcessLocalWithRT s rt process = do
 runProcessLocalWithRT_ :: HostNameStrategy -> RemoteTable -> Process () -> IO ()
 runProcessLocalWithRT_ strategy rtable process = do
   host <- findHostName strategy
-  NT.createTransport (NT.defaultTCPAddr host "0") NT.defaultTCPParameters >>= \case
+  NT.createTransport (NT.defaultTCPAddr host "0") tcpParameters >>= \case
     Left e -> Log.throw e
     Right t -> do
       node <- Node.newLocalNode t rtable
       Log.info "Running on node" (Node.localNodeId node)
       Node.runProcess node process
+  where
+    -- With keep-alive, a connection whose other end has gone without
+    -- closing it (its machine is down, or unreachable) is found dead
+    -- after the kernel's keep-alive time, about two hours by default
+    -- on Linux. Without it, a worker would wait for ever for a master
+    -- whose machine is down.
+    tcpParameters = NT.defaultTCPParameters { NT.tcpKeepAlive = True }

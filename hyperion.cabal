@@ -42,9 +42,14 @@ library
       Hyperion.Server
       Hyperion.ServiceId
       Hyperion.Slurm
+      Hyperion.Slurm.BillingWeights
+      Hyperion.Slurm.Budget
+      Hyperion.Slurm.Command
       Hyperion.Slurm.Environment
       Hyperion.Slurm.JobId
+      Hyperion.Slurm.Sacct
       Hyperion.Slurm.Sbatch
+      Hyperion.Slurm.Scancel
       Hyperion.TokenPool
       Hyperion.Util
       Hyperion.Worker
@@ -182,16 +187,21 @@ test-suite hyperion-test
   build-depends:
       async
     , base
+    , containers
     , directory
     , distributed-process
+    , exceptions
     , filepath
     , hyperion
     , mtl
     , network-transport
+    , network-transport-tcp
     , optparse-applicative
     , process
     , sqlite-simple
     , tasty
     , tasty-hunit
     , temporary
+    , text
+    , time
   default-language: GHC2021
