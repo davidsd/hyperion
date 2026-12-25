@@ -75,14 +75,17 @@ tests:
     source-dirs: test
     main: Main.hs
     dependencies:
+      - async
       - base
       - directory
       - distributed-process
       - filepath
       - hyperion
+      - mtl
       - network-transport
       - optparse-applicative
       - process
+      - sqlite-simple
       - tasty
       - tasty-hunit
       - temporary

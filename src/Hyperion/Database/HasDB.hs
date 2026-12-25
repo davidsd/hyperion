@@ -7,6 +7,7 @@ import Control.Monad.Catch    (MonadCatch, try)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Monad.Reader   (MonadReader)
 import Data.Pool              qualified as Pool
+import Data.Text              qualified as Text
 import Database.SQLite.Simple qualified as Sql
 import Hyperion.Log           qualified as Log
 import Hyperion.OsPath        (OsPath)
@@ -55,6 +56,21 @@ instance HasDB DatabaseConfig where
 
 type Pool = Pool.Pool Sql.Connection
 
+-- | Open the SQLite DB in the given file, so that its statements wait up to
+-- 'lockTimeoutSeconds' for a lock that another process holds. By default they
+-- fail at once.
+openConnection :: OsPath -> IO Sql.Connection
+openConnection dbPath = do
+  conn <- Sql.open $ toString dbPath
+  Sql.execute_ conn $ Sql.Query $ Text.pack $
+    "pragma busy_timeout = " <> show (1000 * lockTimeoutSeconds)
+  pure conn
+
+-- | Every program and job writes one row at a time, so a lock should be held
+-- for much less than this. 'withConnectionRetry' tries again after it.
+lockTimeoutSeconds :: Int
+lockTimeoutSeconds = 10
+
 -- | Produces a default pool with connections to the SQLite DB in the given file
 newDefaultPool :: OsPath -> IO (Pool.Pool Sql.Connection)
 newDefaultPool dbPath = do
@@ -64,7 +80,7 @@ newDefaultPool dbPath = do
     poolSize = 1
   Pool.newPool $
     Pool.setNumStripes (Just stripes) $
-    Pool.defaultPoolConfig (Sql.open $ toString dbPath) Sql.close connectionTime (stripes * poolSize)
+    Pool.defaultPoolConfig (openConnection dbPath) Sql.close connectionTime (stripes * poolSize)
 
 -- | Extracts the connection pool from the environment of our monad, gets a
 -- connection and runs the supplied function with it

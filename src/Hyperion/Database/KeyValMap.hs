@@ -17,7 +17,6 @@ import Data.ByteString.Lazy             qualified as LBS
 import Data.Data                        (Typeable)
 import Data.Text                        (Text)
 import Data.Text.Encoding               qualified as T
-import Data.Time.Clock                  (UTCTime)
 import Database.SQLite.Simple           qualified as Sql
 import Database.SQLite.Simple.FromField qualified as Sql
 import Database.SQLite.Simple.Ok        qualified as Sql
@@ -50,6 +49,11 @@ import Prelude                          hiding (lookup)
 -- one. Older entries are always ignored. Thus, an update can be
 -- achieved by inserting a new key val pair.
 --
+-- The newest entry is the one written last: the one with the largest
+-- row id. (Rows are never deleted, so a later row has a larger row
+-- id.) The column @created_at@ is not used for this: its times have a
+-- resolution of one second, and a clock can step back.
+--
 -- The reason for this choice is that newer programs should not modify
 -- data associated with old programs. However, a new program may
 -- lookup data from old programs. This convention allows one to change
@@ -75,13 +79,20 @@ instance Sql.ToField (KeyValMap a b) where
 -- respectively.
 --
 -- @program_id@ is not used in lookups
+--
+-- Also creates the table's index, without which a lookup reads the whole
+-- table, in a database that does not have it.
 setupKeyValTable
   :: (MonadIO m, MonadReader env m, HasDB env, MonadCatch m)
   => m ()
 setupKeyValTable = withConnectionRetry $ \conn -> do
-  Sql.execute_ conn sql
+  Sql.execute_ conn createTable
+  Sql.execute_ conn createIndex
   where
-    sql =
+    createIndex =
+      "create index if not exists hyperion_key_val_by_key \
+      \on hyperion_key_val(kv_map, key)"
+    createTable =
       "create table if not exists hyperion_key_val \
       \( program_id text not null \
       \, kv_map text not null \
@@ -146,12 +157,12 @@ lookup kvMap key = withConnectionRetry $ \conn -> do
     sql =
       "select val from hyperion_key_val \
       \where kv_map = ? and key = ? \
-      \order by created_at desc \
+      \order by rowid desc \
       \limit 1"
 
 -- | Returns the list of all kev-value pairs for a given map. Again
 -- only keeps the latest version of the value according to the
--- convention.
+-- convention. The pairs are ordered from the oldest to the newest.
 --
 -- If fails, retries using 'withConnectionRetry'
 lookupAll
@@ -160,13 +171,16 @@ lookupAll
   -> m [(a,b)]
 lookupAll kvMap = withConnectionRetry $ \conn -> do
   result <- Sql.query conn sql (Sql.Only kvMap)
-  return $ map (\(JsonField a, JsonField b, _ :: UTCTime) -> (a,b)) result
+  return $ map (\(JsonField a, JsonField b) -> (a,b)) result
   where
     sql =
-      "select key, val, max(created_at) from hyperion_key_val \
-      \where kv_map = ? \
-      \group by key \
-      \order by created_at"
+      "select key, val from hyperion_key_val \
+      \where rowid in \
+      \( select max(rowid) from hyperion_key_val \
+      \  where kv_map = ? \
+      \  group by key \
+      \) \
+      \order by rowid"
 
 -- | Same as 'lookup' but with a default value provided
 lookupDefault

@@ -180,14 +180,17 @@ test-suite hyperion-test
       test
   ghc-options: -Wall -Wcompat -Wincomplete-record-updates -Wincomplete-uni-patterns -Wredundant-constraints -O2 -Wunused-packages -threaded
   build-depends:
-      base
+      async
+    , base
     , directory
     , distributed-process
     , filepath
     , hyperion
+    , mtl
     , network-transport
     , optparse-applicative
     , process
+    , sqlite-simple
     , tasty
     , tasty-hunit
     , temporary
