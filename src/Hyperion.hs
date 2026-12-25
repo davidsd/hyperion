@@ -13,10 +13,10 @@ import Hyperion.ObjectId           as Exports
 import Hyperion.ProgramId          as Exports
 import Hyperion.Remote             as Exports
 import Hyperion.ServiceId          as Exports
+import Hyperion.Slurm.JobNodes     as Exports
 import Hyperion.Static             as Exports
 import Hyperion.TokenPool          as Exports
 import Hyperion.WorkDir            as Exports (WorkDir (..), WorkDirInUse (..),
                                                withWorkDir)
 import Hyperion.Worker             as Exports
-import Hyperion.WorkerCommand      as Exports
 import Hyperion.WorkerCpuPool      as Exports

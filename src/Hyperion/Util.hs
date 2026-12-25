@@ -1,4 +1,6 @@
+{-# LANGUAGE DerivingStrategies  #-}
 {-# LANGUAGE LambdaCase          #-}
+{-# LANGUAGE NoFieldSelectors    #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings   #-}
 {-# LANGUAGE TypeOperators       #-}
@@ -26,6 +28,7 @@ import Data.Text                  qualified as Text
 import Data.Text.Lazy             qualified as LazyText
 import Data.Time.Clock            (NominalDiffTime)
 import Data.Vector                qualified as V
+import Hyperion.CommandLine       (CommandLine (..))
 import Hyperion.Log               qualified as Log
 import Hyperion.OsPath            (OsPath, replaceDirectory)
 import Hyperion.OsString          (OsString, encodeUtf, hashBase64SafeOsString,
@@ -91,31 +94,51 @@ randomString len = replicateM len $ toAlpha <$> randomRIO (0, 51)
 randomOsString :: Int -> IO OsString
 randomOsString = encodeUtf <=< randomString
 
--- | @retryRepeated n doTry m@ tries to run @doTry m@ n-1 times, after
--- which it runs @m@ 1 time. After each failure waits 15-90 seconds
--- randomly. Returns on first success.  Failure is represented by a
--- 'Left' value.
+-- | How often something that can fail is tried before its failure counts.
+data Attempts
+  = Forever
+  | -- | This many times in all, the first one included. It is always tried once.
+    AtMost Int
+  deriving stock (Eq, Show)
+
+-- | How a connection to something that was started is waited for.
+data ConnectionAttempts = MkConnectionAttempts
+  { -- | How long it may take to connect. After that it is given up.
+    timeout  :: NominalDiffTime
+    -- | How often one is started, if those before did not connect in time.
+  , attempts :: Attempts
+  }
+  deriving stock (Eq, Show)
+
+-- | @retryRepeated attempts doTry m@ runs @m@ until it succeeds, or for the given number
+-- of times. Every run but the last allowed one is @doTry m@, where a failure is a 'Left'
+-- value, and is followed by a random wait of 15 to 90 seconds. The last one is @m@ itself,
+-- so its failure is the caller's.
 retryRepeated
   :: (Show e, MonadIO m)
-  => Int -- ^ If this is 0 (or less), then it attempt @doTry m@ indefinitely.
+  => Attempts
   -> (m a -> m (Either e a))
   -> m a
   -> m a
-retryRepeated n doTry m = go n
+retryRepeated attempts doTry m = case attempts of
+  Forever            -> tryThen attempts
+  AtMost n | n > 1   -> tryThen (AtMost (n - 1))
+           | otherwise -> m
   where
-    go 1 = m
-    go k = doTry m >>= \case
-      Left e  -> wait e >> go (k-1)
+    tryThen attemptsLeft = doTry m >>= \case
+      Left e  -> wait e >> retryRepeated attemptsLeft doTry m
       Right b -> return b
     wait e = do
       t <- liftIO $ randomRIO (15, 90)
-      Log.warn "Unsuccessful" (WaitRetry e t)
+      Log.warn "Unsuccessful" MkFailedAttempt { failure = e, secondsToWait = t }
       liftIO $ threadDelay $ t*1000*1000
 
-data WaitRetry e = WaitRetry
-  { err      :: e
-  , waitTime :: Int
-  } deriving Show
+-- | What is known after an attempt that failed.
+data FailedAttempt e = MkFailedAttempt
+  { failure       :: e
+    -- | The time until the next attempt.
+  , secondsToWait :: Int
+  } deriving stock (Show)
 
 -- | @retryExponential doTry m@ tries to run @doTry m@. After the n-th
 -- successive failure, it waits time 2^n*t0, where t0 is a randomly
@@ -128,7 +151,7 @@ data WaitRetry e = WaitRetry
 retryExponential
   :: MonadIO m
   => (m a -> m (Either e a))
-  -> (WaitRetry e -> m ())
+  -> (FailedAttempt e -> m ())
   -> m a
   -> m a
 retryExponential doTry handleErr m = go 1
@@ -138,7 +161,7 @@ retryExponential doTry handleErr m = go 1
       Right b -> return b
     wait timeMultiplier e = do
       t <- liftIO . fmap (* timeMultiplier) $ randomRIO (10, 20)
-      handleErr (WaitRetry e t)
+      handleErr MkFailedAttempt { failure = e, secondsToWait = t }
       liftIO $ threadDelay $ t*1000*1000
 
 -- | Catch any exception, log it, and return as a string. In this
@@ -263,15 +286,15 @@ withDict r Dict = r
 -- NB2: Async documentation recommends using 'withAsync', however the
 -- behavior of that function is different, and it would cancel the
 -- 'Async' on return from 'link'.
-runCmdLocalAsync :: (OsString, [OsString]) -> IO ()
-runCmdLocalAsync (cmd, args) = Async.async (callProcess cmd' args') >>= Async.link where
-  cmd' = toString cmd
-  args' = map toString args
+runCmdLocalAsync :: CommandLine -> IO ()
+runCmdLocalAsync command =
+  Async.async (callProcess (toString command.executable) (map toString command.arguments))
+    >>= Async.link
 
 -- | Run the given command and log the command. This is suitable
 -- for running on remote machines so we can keep track of what is
 -- being run where.
-runCmdLocalLog :: (OsString, [OsString]) -> IO ()
+runCmdLocalLog :: CommandLine -> IO ()
 runCmdLocalLog c = do
   Log.info "Running command" c
   runCmdLocalAsync c

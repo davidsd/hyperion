@@ -38,12 +38,6 @@ type Lock = STM.TMVar ProcessId
 
 newtype Key a = Key { unKey :: a }
 
---newLockedLock :: ProcessId -> STM.STM Lock
---newLockedLock = STM.newTMVar
---
---newUnlockedLock :: STM.STM Lock
---newUnlockedLock = STM.newEmptyTMVar
-
 isLocked :: Lock -> STM.STM Bool
 isLocked l = not <$> STM.isEmptyTMVar l
 
@@ -57,11 +51,6 @@ lock = flip STM.putTMVar
 -- Doesn't block
 unlock :: Lock -> STM.STM ()
 unlock = void . STM.tryTakeTMVar
-
---wait :: Lock -> STM.STM ()
---wait l = STM.isEmptyTMVar l >>= \case
---  True -> return ()
---  False -> STM.retry
 
 -- By default, all locks are open
 type LockMap = STM.TVar (Map.Map ByteString Lock)
@@ -184,19 +173,6 @@ unlockRemote_ bss' =
     bss :: [ByteString]
     bss = decode bss'
 
---isLockedRemote_ :: ByteString -> Process Bool
---isLockedRemote_ bs = do
---  getMasterNodeId >>= \case
---    Nothing -> do
---      lvar <- getLockMap
---      liftIO . STM.atomically $ do
---        lmap <- STM.readTVar lvar
---        let mlock = Map.lookup bs lmap
---        maybe (return False) isLocked mlock
---    Just nid ->
---      call (staticPtr (static SerializableDict)) nid $
---        closure (staticPtr (static isLockedRemote_)) bs
-
 serialize :: (Typeable a, Binary a) => a -> ByteString
 serialize a = encode (typeOf a, a)
 
@@ -208,9 +184,6 @@ lockRemote a = do
 
 unlockRemote :: (Typeable a, Binary a) => [Key a] -> Process ()
 unlockRemote a = unlockRemote_ $ encode (map (serialize . unKey) a)
-
---isLockedRemote :: (Typeable a, Binary a) => a -> Process Bool
---isLockedRemote = isLockedRemote_ . serialize
 
 withLocks :: (Typeable a, Binary a) => [a] -> Process r -> Process r
 withLocks obj = bracket (lockRemote obj) unlockRemote . const

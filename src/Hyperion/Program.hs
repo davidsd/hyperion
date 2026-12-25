@@ -293,7 +293,7 @@ runReadingOutput c input = do
 runAttempts :: Command -> IO (ExitCode, a) -> IO a
 runAttempts c = fmap snd . runAttemptsExpecting [] c
 
--- | 'loggedWith', where a run that ends with one of the given exit codes
+-- | 'runAttempts', where a run that ends with one of the given exit codes
 -- is not a failure (see 'runExpecting').
 runAttemptsExpecting :: [Int] -> Command -> IO (ExitCode, a) -> IO (ExitCode, a)
 runAttemptsExpecting expected c start = attempt (maybe [] (.waits) c.launchRetry)

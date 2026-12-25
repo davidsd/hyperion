@@ -111,7 +111,7 @@ runRemoteBinarySearchJob n points eps = remoteEvalJob $
 clusterComputation :: ProgramOptions -> Cluster ()
 clusterComputation ProgramOptions{..} =
   -- | For each submitted job, require 2 nodes with 2 cores each
-  local (setJobType (MPIJob 2 2)) $ do
+  local (setJobNodes MkJobNodes { nodes = 2, tasksPerNode = 2 }) $ do
   Log.text "Running an example computation"
   -- | Concurrently run runRemoteBinarySearchJob for n=2,3,4. This
   -- code will submit 3 different Slurm jobs.
@@ -166,7 +166,7 @@ mkHyperionConfig ProgramOptions{..} =
   in HyperionConfig{..}
 
 hyperionStaticConfig :: HyperionStaticConfig
-hyperionStaticConfig = defaultHyperionStaticConfig { commandTransport = SRun Nothing
+hyperionStaticConfig = defaultHyperionStaticConfig { commandTransport = SRun defaultSrunCommand
                                                    , hostNameStrategy = useSubnet $ Subnet (255, 255, 0, 0) (10, 211, 0, 0)
                                                    }
 

@@ -44,7 +44,6 @@ import Prelude                hiding (lookup)
 data DatabaseConfig = DatabaseConfig
   { dbPool      :: Pool.Pool Sql.Connection
   , dbProgramId :: ProgramId
-  , dbRetries   :: Int
   }
 
 -- | 'HasDB' typeclass

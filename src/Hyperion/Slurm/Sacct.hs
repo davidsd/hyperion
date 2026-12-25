@@ -119,7 +119,7 @@ parseJobAccounts = fmap Map.fromList . traverse lineAccount . T.lines
       partition <- Attoparsec.takeWhile (/= '|') <* char '|'
       requested <- Attoparsec.takeWhile (/= '|') <* char '|'
       allocated <- Attoparsec.takeText
-      billing <- billingOf (if T.null allocated then requested else allocated)
+      billing <- billingEntry (if T.null allocated then requested else allocated)
       let account = MkJobAccount
             { state = state, elapsed = elapsed, billing = billing, partition = partition }
       pure (MkJobNumber number, account)
@@ -128,8 +128,8 @@ parseJobAccounts = fmap Map.fromList . traverse lineAccount . T.lines
     field = takeWhile1 (\c -> c /= '|' && not (isEndOfLine c))
 
     -- The @billing@ entry of a list such as @billing=2,cpu=2,mem=5000M,node=1@.
-    billingOf :: Text -> Parser Integer
-    billingOf resources =
+    billingEntry :: Text -> Parser Integer
+    billingEntry resources =
       case [ count | Just count <- map (T.stripPrefix "billing=") (T.splitOn "," resources) ] of
         [count] | Right n <- parseOnly (decimal <* endOfInput) count -> pure n
         _ -> fail ("no billing figure in " <> show resources)

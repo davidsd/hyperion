@@ -12,30 +12,30 @@ module Hyperion.Job where
 import Control.Distributed.Process (Process, spawnLocal)
 import Control.Lens                (lens)
 import Control.Monad               (void, when)
-import Control.Monad.Catch         (throwM, try)
+import Control.Monad.Catch         (Exception, throwM, try)
 import Control.Monad.IO.Class      (MonadIO, liftIO)
 import Control.Monad.Reader        (ReaderT, asks, local, runReaderT)
 import Control.Monad.Trans         (lift)
 import Control.Monad.Trans.Cont    (ContT (..), evalContT)
 import Data.Binary                 (Binary)
+import Data.IORef                  (newIORef, readIORef, writeIORef)
 import Data.List                   (isPrefixOf)
 import Data.Map                    (Map)
 import Data.Map                    qualified as Map
-import Data.Maybe                  (catMaybes, isNothing)
-import Data.Time.Clock             (NominalDiffTime)
+import Data.Maybe                  (isNothing)
 import Data.Typeable               (Typeable)
 import Hyperion.Cluster            (Cluster, ClusterEnv (..),
                                     HasProgramInfo (..), ProgramInfo (..),
                                     dbConfigFromProgramInfo)
-import Hyperion.Command            (hyperionWorkerCommand)
+import Hyperion.CommandLine        (CommandLine)
 import Hyperion.Config             (HyperionStaticConfig (..),
-                                    defaultHyperionStaticConfig)
+                                    defaultHyperionStaticConfig,
+                                    timeForJobWorkerToConnect)
 import Hyperion.Database           qualified as DB
 import Hyperion.HasWorkers         (HasWorkerLauncher (..), remoteEval,
                                     withRemoteRun)
 import Hyperion.Log                qualified as Log
-import Hyperion.OsPath             (OsPath, OsString, dropExtension, (<.>),
-                                    (</>))
+import Hyperion.OsPath             (OsPath, dropExtension, (<.>), (</>))
 import Hyperion.ProgramId          (ProgramId (..))
 import Hyperion.Remote             (runProcessLocalWithRT)
 import Hyperion.ServiceId          (ServiceId, serviceIdToOsString,
@@ -43,16 +43,16 @@ import Hyperion.ServiceId          (ServiceId, serviceIdToOsString,
 import Hyperion.Slurm              (JobId (..))
 import Hyperion.Slurm              qualified as Slurm
 import Hyperion.Static             (Closure, Static (..), cAp, cPure)
-import Hyperion.Util               (myExecutable, retryRepeated,
-                                    runCmdLocalAsync, runCmdLocalLog)
+import Hyperion.Util               (ConnectionAttempts (..), myExecutable,
+                                    retryRepeated, runCmdLocalAsync,
+                                    runCmdLocalLog)
 import Hyperion.Worker             (RemoteProcessRunner, Service (..),
                                     WorkerConnectionTimeout,
-                                    WorkerLauncher (..), emptyOnServiceExit,
-                                    emptyStoreCancelAction,
-                                    getWorkerStaticConfig,
+                                    WorkerLauncher (..), getWorkerStaticConfig,
                                     initWorkerRemoteTable,
                                     mkSerializableClosureProcess, runWorker,
                                     withRemoteRunProcess)
+import Hyperion.WorkerCommand      (WorkerArguments (..), hyperionWorkerCommand)
 import Hyperion.WorkerCpuPool      (NumCPUs, SSHError, WorkerAddr,
                                     WorkerCpuPool)
 import Hyperion.WorkerCpuPool      qualified as WCP
@@ -73,17 +73,15 @@ import System.Environment          (getEnvironment)
 --     * information about the database used for recording results of the calculations,
 --     * number of CPUs available per node, as well as the number of CPUs to
 --       use for remote computations spawned from the 'Job' computation ('jobTaskCpus'),
---     * 'jobTaskLauncher', which allocates 'jobTaskCpus' CPUs on some node from
---       the resources available to the job and launches a worker on that node.
---       That worker is then allowed to use the allocated number of CPUs.
---       Thanks to 'jobTaskLauncher', 'Job' is an instance of 'Hyperion.Remote.HasWorkers' and
---       we can use functions such as 'Hyperion.Remote.remoteEval',
+--     * 'jobTaskNode', the node on which a remote computation gets its worker. Usually
+--       it is the one with the most free CPUs, where 'jobTaskCpus' CPUs are then
+--       allocated for the worker,
 --     * when the job started and when @SLURM@ ends it ('jobPeriod').
 --
 -- The common usecase is that the 'Job' computation is spawned from a 'Cluster'
 -- calculation on login node via, e.g., 'remoteEvalJob' (which acquires job
 -- resources from @SLURM@). The 'Job' computation then manages the job resources
--- and runs remote computations in the allocation via, e.g., 'Hyperion.Remote.remoteEval'.
+-- and runs remote computations in the allocation via, e.g., 'Hyperion.HasWorkers.remoteEval'.
 
 -- * Documentation
 -- $
@@ -94,14 +92,15 @@ type LauncherMap = Map WorkerAddr (WorkerLauncher JobId)
 data JobEnv = JobEnv
   { -- | 'DB.DatabaseConfig' for the database to use
     jobDatabaseConfig    :: DB.DatabaseConfig
-    -- | Number of CPUs available on each node in the job
+    -- | Number of CPUs available on each node in the job. In Slurm it is the number of
+    -- tasks per node: a task is taken to be a CPU.
   , jobNodeCpus          :: NumCPUs
     -- | Number of CPUs to use for running remote functions
   , jobTaskCpus          :: NumCPUs
     -- | 'ProgramInfo' inherited from the master
   , jobProgramInfo       :: ProgramInfo
-    -- | a 'WorkerLauncher' that runs workers with the given number of CPUs allocated
-  , jobTaskLauncher      :: WorkerCpuPool -> LauncherMap -> NumCPUs -> WorkerLauncher JobId
+    -- | The node for remote functions
+  , jobTaskNode          :: TaskNode
     -- | The global static configuration
   , jobStaticConfig      :: HyperionStaticConfig
     -- | A WorkerCpuPool that keeps track of the number of available
@@ -114,6 +113,16 @@ data JobEnv = JobEnv
   , jobPeriod            :: Maybe Slurm.JobPeriod
   }
 
+-- | Where a job runs a remote function.
+data TaskNode
+  = -- | It waits until 'jobTaskCpus' CPUs are free on one node, and they
+    -- are taken from the 'jobWorkerCpuPool' while it runs.
+    NodeWithMostFreeCpus
+  | -- | One of the nodes of 'jobWorkerLauncherMap'. Its free CPUs are not
+    -- looked at.
+    OnNode WorkerAddr
+  deriving stock (Eq, Show)
+
 instance HasProgramInfo JobEnv where
   toProgramInfo = jobProgramInfo
 
@@ -122,8 +131,8 @@ data NodeLauncherConfig = NodeLauncherConfig
   {
     -- | The directory to which the workers shall log.
     nodeLogDir       :: OsPath
-    -- | Provides 'commandTransport', 'nodeLauncherTimeoutRetries' and
-    -- 'workerCommand'.
+    -- | Provides 'commandTransport', 'nodeLauncherConnection' and
+    -- 'workerWrapper'.
   , nodeStaticConfig :: HyperionStaticConfig
   }
 
@@ -135,13 +144,15 @@ instance DB.HasDB JobEnv where
       set cfg databaseConfig' = cfg { jobDatabaseConfig = databaseConfig' }
 
 -- | Make 'JobEnv' an instance of 'HasWorkerLauncher'. The 'WorkerLauncher' returned
--- by 'toWorkerLauncher' launches workers with 'jobTaskCpus' CPUs available to them.
+-- by 'toWorkerLauncher' launches workers where 'jobTaskNode' says.
 --
 -- This makes 'Job' an instance of 'HasWorkers' and gives us access to functions in
--- "Hyperion.Remote".
+-- "Hyperion.HasWorkers".
 instance HasWorkerLauncher JobEnv where
-  toWorkerLauncher env =
-    env.jobTaskLauncher env.jobWorkerCpuPool env.jobWorkerLauncherMap env.jobTaskCpus
+  toWorkerLauncher env = case env.jobTaskNode of
+    NodeWithMostFreeCpus ->
+      poolLauncher env.jobWorkerCpuPool env.jobWorkerLauncherMap env.jobTaskCpus
+    OnNode addr -> env.jobWorkerLauncherMap Map.! addr
 
 -- | 'Job' monad is simply 'Process' with 'JobEnv' environment.
 type Job = ReaderT JobEnv Process
@@ -150,31 +161,24 @@ type Job = ReaderT JobEnv Process
 setTaskCpus :: NumCPUs -> JobEnv -> JobEnv
 setTaskCpus n cfg = cfg { jobTaskCpus = n }
 
--- | How long a worker started on a node of a running job may take to
--- connect. It waits in no queue, so one that takes longer is lost, and
--- without a limit the job would wait for it until its own end. A program
--- on a slow file system can take minutes to load.
-timeForJobWorkerToConnect :: NominalDiffTime
-timeForJobWorkerToConnect = 5 * 60
-
 -- | Given a 'WorkerCpuPool', a collection of 'WorkerLauncher's for
--- several noeds, and a number of CPU's, define a withLaunchedWorker
+-- several nodes, and a number of CPUs, define a withLaunchedWorker
 -- that determines which node has the available resources (and is
--- least busy) and launches a job on that node.
-defaultPoolLauncher
+-- least busy) and launches a worker on that node.
+poolLauncher
   :: WorkerCpuPool
   -> LauncherMap
   -> NumCPUs
   -> WorkerLauncher JobId
-defaultPoolLauncher workerCpuPool launcherMap nCpus = WorkerLauncher
-  { withLaunchedWorker = \serviceIdToLogPath service goJobId ->
+poolLauncher workerCpuPool launcherMap nCpus = WorkerLauncher
+  { withLaunchedWorker = \logFile service goJobId ->
       WCP.withWorkerAddr workerCpuPool nCpus $ \addr ->
-      withLaunchedWorker (launcherMap Map.! addr) serviceIdToLogPath service goJobId
-  , overrideToLogPath = Nothing
+      withLaunchedWorker (launcherMap Map.! addr) logFile service goJobId
+    -- The launchers of a job's nodes all log to one directory.
+  , logPath           = (snd (Map.findMin launcherMap)).logPath
   , connectionTimeout = Just timeForJobWorkerToConnect
   , onRemoteError     = \e _ -> throwM e
-  , storeCancelAction = emptyStoreCancelAction
-  , onServiceExit     = emptyOnServiceExit
+  , whileCancellable  = \_ _ go -> go
   , launchLogLevel    = Log.Debug
   }
 
@@ -183,7 +187,7 @@ defaultPoolLauncher workerCpuPool launcherMap nCpus = WorkerLauncher
 -- 'runReaderT'. The environment is mostly constructed from @SLURM@
 -- environment variables and 'ProgramInfo'. The exceptions to these
 -- are 'jobTaskCpus', which is set to @'NumCPUs' 1@, and
--- 'jobTaskLauncher', which is created by 'withPoolLauncher'.
+-- 'jobTaskNode', which is 'NodeWithMostFreeCpus'.
 -- The log file has the form \"\/a\/b\/c\/progid\/serviceid.log\"
 -- . The log directory for the node is obtained by dropping
 -- the .log extension: \"\/a\/b\/c\/progid\/serviceid\"
@@ -219,7 +223,7 @@ runJobSlurm programInfo go = do
         { jobDatabaseConfig    = dbConfig
         , jobNodeCpus          = nodeCpus
         , jobTaskCpus          = 1
-        , jobTaskLauncher      = defaultPoolLauncher
+        , jobTaskNode          = NodeWithMostFreeCpus
         , jobProgramInfo       = programInfo
         , jobStaticConfig      = staticConfig
         , jobWorkerCpuPool     = workerCpuPool
@@ -247,27 +251,27 @@ runJobLocal staticConfig programInfo go =
   dbConfig <- liftIO $ dbConfigFromProgramInfo programInfo
   workerCpuPool <- liftIO $ WCP.newPool Map.empty
   let
+    localNode = WCP.LocalHost "localhost"
     localLauncher = WorkerLauncher
-      -- TODO: redirect logs if overrideToLogPath is specified?
+      -- The worker is a thread of this process, and logs where it does.
       { withLaunchedWorker = \_ service goJobId -> do
           _ <- spawnLocal (void (runWorker service))
           goJobId (JobName (serviceIdToText service.serviceId))
-      , overrideToLogPath = Nothing
+      , logPath           = workerLogPath (programLogDir programInfo)
       , connectionTimeout = Nothing
       , onRemoteError     = \e _ -> throwM e
-      , storeCancelAction = emptyStoreCancelAction
-      , onServiceExit     = emptyOnServiceExit
+      , whileCancellable  = \_ _ go -> go
       , launchLogLevel    = Log.Debug
       }
   runReaderT go $ JobEnv
     { jobDatabaseConfig    = dbConfig
     , jobNodeCpus          = 1
     , jobTaskCpus          = 1
-    , jobTaskLauncher      = \_ _ _ -> localLauncher
+    , jobTaskNode          = OnNode localNode
     , jobProgramInfo       = programInfo
     , jobStaticConfig      = staticConfig
     , jobWorkerCpuPool     = workerCpuPool
-    , jobWorkerLauncherMap = Map.singleton (WCP.LocalHost "localhost") localLauncher
+    , jobWorkerLauncherMap = Map.singleton localNode localLauncher
     , jobPeriod            = Nothing
     }
 
@@ -282,41 +286,36 @@ runJobLocal' = runJobLocal defaultHyperionStaticConfig dummyProgramInfo
 -- 'ServiceId' supplied to 'withLaunchedWorker' to construct 'JobId'
 -- (through 'JobName').  The supplied 'OsPath' is used as log
 -- directory for the worker, with the log file name derived from
--- 'ServiceId'. The supplied function (the @workerCommand@ of
--- 'HyperionStaticConfig') turns 'hyperionWorkerCommand' into the command
--- that is run.
+-- 'ServiceId'. The supplied wrapper is the @workerWrapper@ of
+-- 'HyperionStaticConfig'.
 workerLauncherWithRunCmd
   :: MonadIO m
-  => ((OsString, [OsString]) -> (OsString, [OsString]))
+  => Maybe CommandLine
   -> OsPath
-  -> ((OsString, [OsString]) -> Process ())
+  -> (CommandLine -> Process ())
   -> m (WorkerLauncher JobId)
-workerLauncherWithRunCmd workerCommand logDir runCmd = liftIO $ do
+workerLauncherWithRunCmd wrapper logDir runCmd = liftIO $ do
   hyperionExec <- myExecutable
   logThreshold <- Log.getThreshold
   pure $ WorkerLauncher
-    { withLaunchedWorker = \serviceIdToLogPath service goJobId -> do
-        let jobId = JobName (serviceIdToText service.serviceId)
-            logFile = case serviceIdToLogPath of
-              Just toPath -> toPath service.serviceId
-              Nothing     -> logDir </> serviceIdToOsString service.serviceId <.> "log"
-        runCmd $ workerCommand $ hyperionWorkerCommand logThreshold hyperionExec service logFile
-        goJobId jobId
-    , overrideToLogPath = Nothing
+    { withLaunchedWorker = \logFile service goJobId -> do
+        runCmd $ hyperionWorkerCommand wrapper hyperionExec MkWorkerArguments
+          { service = service, logFile = logFile, logThreshold = logThreshold }
+        goJobId (JobName (serviceIdToText service.serviceId))
+    , logPath           = workerLogPath logDir
     , connectionTimeout = Just timeForJobWorkerToConnect
     , onRemoteError     = \e _ -> throwM e
-    , storeCancelAction = emptyStoreCancelAction
-    , onServiceExit     = emptyOnServiceExit
+    , whileCancellable  = \_ _ go -> go
     , launchLogLevel    = Log.Debug
     }
 
--- | Given a `NodeLauncherConfig` and a 'WorkerAddr' runs the
--- continuation 'Maybe' passing it a pair @('WorkerAddr',
--- 'WorkerLauncher' 'JobId')@.  Passing 'Nothing' repersents a
--- command transport failure.
---
--- While 'WorkerAddr' is preserved, the passed 'WorkerLauncher'
--- launches workers on the node at 'WorkerAddr'. The launcher is
+-- | The log file of a worker that logs to the given directory.
+workerLogPath :: OsPath -> ServiceId -> OsPath
+workerLogPath logDir serviceId = logDir </> serviceIdToOsString serviceId <.> "log"
+
+-- | Runs the continuation with a 'WorkerLauncher' that launches workers
+-- on the node at the given 'WorkerAddr', or with 'Nothing' if the
+-- command transport fails. The launcher is
 -- derived from 'workerLauncherWithRunCmd', where command runner is
 -- either local shell (if 'WorkerAddr' is 'LocalHost') or a
 -- 'RemoteFunction' that runs the local shell on 'WorkerAddr' via
@@ -346,47 +345,53 @@ workerLauncherWithRunCmd workerCommand logDir runCmd = liftIO $ do
 -- effectively, we keep a connection open to each node so that we no
 -- longer have to use the command transport.
 --
--- If nodeLauncherTimeoutRetries is specified, we retry setting up the
--- node launcher the given number of times, applying the given timeout
--- each time. Otherwise the utility worker has 'timeForJobWorkerToConnect',
--- and there is no retry.
+-- A utility worker that does not connect is started again as
+-- 'nodeLauncherConnection' says. The continuation is run once: an error
+-- in it is thrown to the caller, whatever its type.
 withNodeLauncher
   :: NodeLauncherConfig
   -> WorkerAddr
-  -> (Maybe (WorkerAddr, WorkerLauncher JobId) -> Process a)
+  -> (Maybe (WorkerLauncher JobId) -> Process a)
   -> Process a
-withNodeLauncher cfg addr' go = case addr' of
+withNodeLauncher cfg workerAddr go = case workerAddr of
   WCP.RemoteAddr addr -> do
     remoteLauncher <-
-      workerLauncherWithRunCmd staticCfg.workerCommand cfg.nodeLogDir
+      workerLauncherWithRunCmd staticCfg.workerWrapper cfg.nodeLogDir
       (liftIO . WCP.remoteRunCmd addr staticCfg.commandTransport)
+    hasConnected <- liftIO $ newIORef False
     let
-      remoteLauncherWithTimeout = case staticCfg.nodeLauncherTimeoutRetries of
-        Just (connectTime, _) -> remoteLauncher { connectionTimeout = Just connectTime }
-        Nothing               -> remoteLauncher
-      maybeTimeoutRetry = case staticCfg.nodeLauncherTimeoutRetries of
-        Just (_, n) -> retryRepeated n (try @Process @WorkerConnectionTimeout)
-        Nothing     -> id
+      connection = staticCfg.nodeLauncherConnection
+      -- Catches an error of the connection. One that comes later is the
+      -- continuation's, even if it has the same type: the continuation can
+      -- start workers of its own.
+      tryToConnect :: Exception e => Process b -> Process (Either e b)
+      tryToConnect action = try action >>= \case
+        Right result -> pure (Right result)
+        Left e       -> do
+          isLater <- liftIO $ readIORef hasConnected
+          if isLater then throwM e else pure (Left e)
     eitherResult <-
-      try @Process @SSHError $
-      maybeTimeoutRetry $ do
-      withRemoteRunProcess remoteLauncherWithTimeout $ \remoteRunNode ->
+      tryToConnect @SSHError $
+      retryRepeated connection.attempts (tryToConnect @WorkerConnectionTimeout) $
+      withRemoteRunProcess remoteLauncher { connectionTimeout = Just connection.timeout } $
+      \remoteRunNode -> do
+        liftIO $ writeIORef hasConnected True
         let
           runCmdOnNode cmd = do
             scp <- mkSerializableClosureProcess closureDict $ pure $
               static (liftIO . runCmdLocalLog) `cAp` cPure cmd
             remoteRunNode scp
-        in
-          workerLauncherWithRunCmd staticCfg.workerCommand cfg.nodeLogDir runCmdOnNode >>= \launcher ->
-          go (Just (addr', launcher))
+        launcher <- workerLauncherWithRunCmd staticCfg.workerWrapper cfg.nodeLogDir runCmdOnNode
+        go (Just launcher)
     case eitherResult of
       Right result -> return result
       Left err -> do
         Log.warn "Couldn't start launcher" err
         go Nothing
-  WCP.LocalHost _ ->
-    workerLauncherWithRunCmd staticCfg.workerCommand cfg.nodeLogDir (liftIO . runCmdLocalAsync) >>= \launcher ->
-    go (Just (addr', launcher))
+  WCP.LocalHost _ -> do
+    launcher <-
+      workerLauncherWithRunCmd staticCfg.workerWrapper cfg.nodeLogDir (liftIO . runCmdLocalAsync)
+    go (Just launcher)
   where
     staticCfg = cfg.nodeStaticConfig
 
@@ -397,9 +402,9 @@ withLauncherMap
   -> [WorkerAddr]
   -> (LauncherMap -> Process a)
   -> Process a
-withLauncherMap cfg addrs' go = evalContT $ do
-  mLaunchers <- mapM (ContT . withNodeLauncher cfg) addrs'
-  let launcherMap = Map.fromList (catMaybes mLaunchers)
+withLauncherMap cfg workerAddrs go = evalContT $ do
+  launchers <- mapM (ContT . withNodeLauncher cfg) workerAddrs
+  let launcherMap = Map.fromList [ (addr, launcher) | (addr, Just launcher) <- zip workerAddrs launchers ]
   Log.info "Started worker launchers at" (Map.keys launcherMap)
   lift $ go launcherMap
 
@@ -452,7 +457,7 @@ remoteEvalJob = remoteEvalJobM . pure
 -- using the given number of CPUs on that node.
 remoteEvalWithCPUs
   :: (Static (Binary b), Typeable b)
-  => Int
+  => NumCPUs
   -> Closure (Process b)
   -> Job b
 remoteEvalWithCPUs nCpus closure =
@@ -472,21 +477,20 @@ remoteEvalOnWorker
   -> Closure (Process b)
   -> Job b
 remoteEvalOnWorker addr closure =
-  local (\env -> env
-          { jobTaskLauncher = \_ _ _ -> env.jobWorkerLauncherMap Map.! addr }) $
+  local (\env -> env { jobTaskNode = OnNode addr }) $
   remoteEval closure
 
--- Same as remoteEvalOnWorker, but with a custom function to specify log path.
+-- | Same as 'remoteEvalOnWorker', but with a custom function to specify log path.
 remoteEvalOnWorkerWithCustomLog
   :: (Static (Binary b), Typeable b)
   => (ServiceId -> OsPath)
   -> WorkerAddr
   -> Closure (Process b)
   -> Job b
-remoteEvalOnWorkerWithCustomLog serviceIdToLogPath addr closure =
+remoteEvalOnWorkerWithCustomLog toLogPath addr closure =
   local (\env -> env
-          { jobTaskLauncher = \_ _ _ -> (env.jobWorkerLauncherMap Map.! addr)
-            { overrideToLogPath = Just serviceIdToLogPath }
-          }
-        ) $
-  remoteEval closure
+          { jobWorkerLauncherMap =
+              Map.adjust (\launcher -> launcher { logPath = toLogPath }) addr
+                env.jobWorkerLauncherMap
+          }) $
+  remoteEvalOnWorker addr closure

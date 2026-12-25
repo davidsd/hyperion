@@ -12,31 +12,29 @@ module Hyperion.Cluster where
 import Control.Distributed.Process      (Process)
 import Control.Distributed.Process.Node (initRemoteTable)
 import Control.Lens                     (lens)
-import Control.Monad.Catch              (bracketOnError, try)
+import Control.Monad.Catch              (bracket, bracketOnError, try)
 import Control.Monad.IO.Class           (MonadIO, liftIO)
 import Control.Monad.Reader             (ReaderT, runReaderT)
 import Data.Aeson                       (FromJSON, ToJSON)
 import Data.Binary                      (Binary)
 import Data.Constraint                  (Dict (..))
-import Data.Maybe                       (fromMaybe)
 import Data.Text                        qualified as Text
 import Data.Time.Clock                  (NominalDiffTime)
-import Data.Typeable                    (Typeable)
 import GHC.Generics                     (Generic)
-import Hyperion.Command                 (hyperionWorkerCommand)
+import Hyperion.CommandLine             (CommandLine (..))
 import Hyperion.Config                  (HyperionConfig (..),
                                          HyperionStaticConfig (..),
-                                         newDatabasePath, timedProgramDir)
+                                         datedProgramDir, prepareDatabase)
 import Hyperion.Database                qualified as DB
+import Hyperion.File                    (removeFileIfExists)
 import Hyperion.HasWorkers              (HasWorkerLauncher (..))
 import Hyperion.LockMap                 (LockMap, newLockMap, registerLockMap)
 import Hyperion.Log                     qualified as Log
 import Hyperion.OsPath                  (OsPath, (<.>), (</>))
 import Hyperion.OsString                (OsString, toText)
-import Hyperion.ProgramId               (ProgramId, newProgramId,
-                                         programIdToOsString)
+import Hyperion.ProgramId               (ProgramId, programIdToOsString)
 import Hyperion.Remote                  (runProcessLocalWithRT)
-import Hyperion.Server                  (ServerState)
+import Hyperion.Server                  (HyperionServer (..))
 import Hyperion.Server                  qualified as Server
 import Hyperion.ServiceId               (ServiceId, serviceIdToOsString,
                                          serviceIdToText)
@@ -45,6 +43,7 @@ import Hyperion.Slurm                   (JobId (..), SbatchError,
 import Hyperion.Slurm                   qualified as Slurm
 import Hyperion.Slurm.Budget            (Budget, jobSize, submitWithin)
 import Hyperion.Slurm.JobId             (JobNumber)
+import Hyperion.Slurm.JobNodes          (JobNodes (..))
 import Hyperion.Slurm.Scancel           (ScancelError, scancel)
 import Hyperion.Static                  (Static (..))
 import Hyperion.TokenPool               (TokenPool, newTokenPool, withToken)
@@ -53,6 +52,8 @@ import Hyperion.Util                    (emailError, retryExponential,
 import Hyperion.Worker                  (RemoteError (..), Service (..),
                                          WorkerLauncher (..),
                                          registerMasterNodeId)
+import Hyperion.WorkerCommand           (WorkerArguments (..),
+                                         hyperionWorkerCommand)
 
 -- * General comments
 -- $
@@ -69,7 +70,7 @@ import Hyperion.Worker                  (RemoteError (..), Service (..),
 --       'clusterWorkerLauncher' that takes 'SbatchOptions' and 'ProgramInfo' to
 --       produce a 'WorkerLauncher'.
 --
--- A 'ClusterEnv' may be initialized with 'Hyperion.Config.newClusterEnv', which
+-- A 'ClusterEnv' may be initialized with 'newClusterEnv', which
 -- use 'slurmWorkerLauncher' to initialize 'clusterWorkerLauncher'. In this
 -- scenario the 'Cluster' monad will operate in the following way. It will perform
 -- the calculations in the master process until some remote function is invoked,
@@ -141,7 +142,6 @@ data ClusterEnv = ClusterEnv
   , clusterProgramInfo     :: ProgramInfo
   , clusterJobOptions      :: SbatchOptions
   , clusterDatabasePool    :: DB.Pool
-  , clusterDatabaseRetries :: Int
   , clusterLockMap         :: LockMap
   , clusterStaticConfig    :: HyperionStaticConfig
   }
@@ -163,12 +163,10 @@ instance DB.HasDB ClusterEnv where
       get env = DB.DatabaseConfig
         { dbPool      = env.clusterDatabasePool
         , dbProgramId = programId env.clusterProgramInfo
-        , dbRetries   = env.clusterDatabaseRetries
         }
       set h dbConfig = h
         { clusterDatabasePool    = dbConfig.dbPool
         , clusterProgramInfo     = h.clusterProgramInfo { programId = dbConfig.dbProgramId }
-        , clusterDatabaseRetries = dbConfig.dbRetries
         }
 
 -- | We make 'ClusterEnv' an instance of 'HasWorkerLauncher'. This makes
@@ -177,12 +175,6 @@ instance DB.HasDB ClusterEnv where
 instance HasWorkerLauncher ClusterEnv where
   toWorkerLauncher env =
     env.clusterWorkerLauncher env.clusterJobOptions env.clusterProgramInfo
-
--- | Type representing resources for an MPI job.
-data MPIJob = MPIJob
-  { mpiNodes         :: Int
-  , mpiNTasksPerNode :: Int
-  } deriving (Eq, Ord, Show, Generic, Binary, FromJSON, ToJSON, Typeable)
 
 runCluster :: ClusterEnv -> Cluster a -> IO a
 runCluster clusterEnv h =
@@ -204,10 +196,10 @@ setJobTime t = modifyJobOptions $ \opts -> opts { time = t }
 setJobMemory :: OsString -> ClusterEnv -> ClusterEnv
 setJobMemory m = modifyJobOptions $ \opts -> opts { mem = Just m }
 
-setJobType :: MPIJob -> ClusterEnv -> ClusterEnv
-setJobType job = modifyJobOptions $ \opts -> opts
-  { nodes = job.mpiNodes
-  , nTasksPerNode = job.mpiNTasksPerNode
+setJobNodes :: JobNodes -> ClusterEnv -> ClusterEnv
+setJobNodes job = modifyJobOptions $ \opts -> opts
+  { Slurm.nodes         = job.nodes
+  , Slurm.nTasksPerNode = job.tasksPerNode
   }
 
 setSlurmPartition :: OsString -> ClusterEnv -> ClusterEnv
@@ -222,56 +214,51 @@ setSlurmAccount a = modifyJobOptions $ \opts -> opts { account = Just a }
 setSlurmQos :: OsString -> ClusterEnv -> ClusterEnv
 setSlurmQos a = modifyJobOptions $ \opts -> opts { qos = Just a }
 
--- | The default number of retries to use in 'withConnectionRetry'. Set to 20.
-defaultDBRetries :: Int
-defaultDBRetries = 20 -- update haddock if changing the value
-
 dbConfigFromProgramInfo :: ProgramInfo -> IO DB.DatabaseConfig
 dbConfigFromProgramInfo pInfo = do
   dbPool <- DB.newDefaultPool (programDatabase pInfo)
   let dbProgramId = programId pInfo
-      dbRetries = defaultDBRetries
   return DB.DatabaseConfig{..}
 
--- | Takes 'HyperionConfig' and returns 'ClusterEnv', the path to the executable,
--- and a new 'ServerState.
+-- | Runs the action with the executable that the program's workers are to run:
+-- 'hyperionCommand', if the 'HyperionConfig' has one. Otherwise it is a copy of the running
+-- executable in 'execDir', with the 'ProgramId' in its name, which is there until the
+-- action ends, also if by an error.
+withWorkerExecutable :: HyperionConfig -> ProgramId -> (OsPath -> IO a) -> IO a
+withWorkerExecutable config programId = case config.hyperionCommand of
+  Just executable -> ($ executable)
+  Nothing         ->
+    bracket (savedExecutable config.execDir (programIdToOsString programId)) removeFileIfExists
+
+-- | The 'ClusterEnv' of a program.
 --
 -- Things to note:
 --
---     * 'programId' is generated randomly.
---     * If 'hyperionCommand' is specified in 'HyperionConfig', then
---       'hyperionExec' == 'hyperionCommand'. Otherwise the running executable
---       is copied to 'execDir' with a unique name, and that is used as 'hyperionExec'.
---     * 'newDatabasePath' is used to determine 'programDatabase' from 'initialDatabase'
---       and 'databaseDir', 'programId'.
---     * 'timedProgramDir' is used to determine 'programLogDir' and 'programDataDir'
+--     * 'prepareDatabase' makes 'programDatabase' from 'initialDatabase', 'databaseDir'
+--       and 'programId'.
+--     * 'datedProgramDir' is used to determine 'programLogDir' and 'programDataDir'
 --       from the values in 'HyperionConfig' and 'programId'.
 --     * 'slurmWorkerLauncher' is used for 'clusterWorkerLauncher'
---     * 'clusterDatabaseRetries' is set to 'defaultDBRetries'.
 newClusterEnv
   :: HyperionConfig
   -> HyperionStaticConfig
-  -> Budget      -- ^ For the Slurm jobs that the program submits
-  -> ServerState
-  -> Int
-  -> IO (ClusterEnv, OsPath)
-newClusterEnv HyperionConfig{..} clusterStaticConfig budget serverState holdPort = do
-  programId    <- newProgramId
-  hyperionExec <- maybe
-    (savedExecutable execDir (programIdToOsString programId))
-    return
-    hyperionCommand
-  programDatabase <- newDatabasePath initialDatabase databaseDir programId
-  programLogDir <- timedProgramDir logDir programId
-  programDataDir <- timedProgramDir dataDir programId
+  -> ProgramId
+  -> OsPath          -- ^ The executable that workers run, see 'withWorkerExecutable'
+  -> Budget          -- ^ For the Slurm jobs that the program submits
+  -> HyperionServer
+  -> IO ClusterEnv
+newClusterEnv HyperionConfig{..} clusterStaticConfig programId workerExecutable budget server = do
+  programDatabase <- prepareDatabase initialDatabase databaseDir programId
+  programLogDir <- datedProgramDir logDir programId
+  programDataDir <- datedProgramDir dataDir programId
   sbatchTokenPool <- newTokenPool maxSlurmJobs
   let clusterJobOptions = defaultSbatchOptions { Slurm.chdir = Just jobDir }
       clusterProgramInfo = ProgramInfo {..}
-      clusterWorkerLauncher = slurmWorkerLauncher emailAddr clusterStaticConfig.workerCommand hyperionExec serverState holdPort sbatchTokenPool budget
-      clusterDatabaseRetries = defaultDBRetries
+      clusterWorkerLauncher = slurmWorkerLauncher emailAddr clusterStaticConfig.workerWrapper
+        workerExecutable server sbatchTokenPool budget
   clusterDatabasePool <- DB.newDefaultPool programDatabase
   clusterLockMap <- newLockMap
-  return (ClusterEnv{..}, hyperionExec)
+  return ClusterEnv{..}
 
 runDBWithProgramInfo :: ProgramInfo -> ReaderT DB.DatabaseConfig IO a -> IO a
 runDBWithProgramInfo pInfo m = do
@@ -281,13 +268,9 @@ slurmWorkerLauncher
   :: Maybe OsString      -- ^ Email address to send notifications to if sbatch
                      -- fails or there is an error in a remote
                      -- job. 'Nothing' means no emails will be sent.
-  -> ((OsString, [OsString]) -> (OsString, [OsString]))
-                     -- ^ Turns 'hyperionWorkerCommand' into the
-                     -- command that sbatch runs (the @workerCommand@
-                     -- of 'HyperionStaticConfig')
-  -> OsPath        -- ^ Path to this hyperion executable
-  -> ServerState     -- ^ ServerState used by the Server
-  -> Int             -- ^ Port used by the Server (needed for error messages)
+  -> Maybe CommandLine -- ^ The 'workerWrapper' of 'HyperionStaticConfig'
+  -> OsPath          -- ^ The executable that workers run
+  -> HyperionServer  -- ^ Where the user can retry and cancel
   -> TokenPool       -- ^ TokenPool for throttling the number of submitted jobs
   -> Budget          -- ^ The limit on what the submitted jobs may cost
   -> SbatchOptions   -- ^ The job's options. Its name is @jobName@ of the
@@ -295,12 +278,12 @@ slurmWorkerLauncher
                      -- the service's id, joined by @-@.
   -> ProgramInfo
   -> WorkerLauncher JobId
-slurmWorkerLauncher emailAddr workerCommand hyperionExec serverState holdPort sbatchTokenPool budget opts progInfo =
+slurmWorkerLauncher emailAddr wrapper workerExecutable server sbatchTokenPool budget opts progInfo =
   WorkerLauncher {..}
   where
     connectionTimeout = Nothing
 
-    overrideToLogPath = Nothing
+    logPath serviceId = programLogDir progInfo </> serviceIdToOsString serviceId <.> "log"
 
     emailAlertUser :: (MonadIO m, Show e) => e -> m ()
     emailAlertUser e = case emailAddr of
@@ -314,19 +297,19 @@ slurmWorkerLauncher emailAddr workerCommand hyperionExec serverState holdPort sb
         msg = mconcat
           [ "This remote process has been put on hold because of an error. "
           , "To retry it, run 'curl localhost:"
-          , Text.pack (show holdPort)
+          , Text.pack (show server.port)
           , "/retry/"
           , serviceIdToText sId
           , "'"
           ]
       Log.err errInfo
       emailAlertUser errInfo
-      Server.blockUntilRetried serverState sId
+      Server.blockUntilRetried server.state sId
       Log.info "Retrying" sId
       go
 
-    withLaunchedWorker :: forall b . Maybe (ServiceId -> OsPath) -> Service -> (JobId -> Process b) -> Process b
-    withLaunchedWorker serviceIdToLogPath service goJobId = withToken sbatchTokenPool $
+    withLaunchedWorker :: forall b . OsPath -> Service -> (JobId -> Process b) -> Process b
+    withLaunchedWorker logFile service goJobId = withToken sbatchTokenPool $
       -- A worker that was used without an error has been told to shut
       -- down, and its job ends by itself. After an error the job may
       -- still be in the queue, or running, and is cancelled. (If this
@@ -349,14 +332,12 @@ slurmWorkerLauncher emailAddr workerCommand hyperionExec serverState holdPort sb
         -- recover. TODO: maybe use the Server?
         submit = do
           logThreshold <- Log.getThreshold
-          let (cmd, args) = workerCommand $
-                hyperionWorkerCommand logThreshold hyperionExec service logFile
+          let command = hyperionWorkerCommand wrapper workerExecutable MkWorkerArguments
+                { service = service, logFile = logFile, logThreshold = logThreshold }
           submitWithin budget (jobSize opts') $
             retryExponential (try @IO @SbatchError) logSbatchError $
-            sbatchCommand opts' cmd args
+            sbatchCommand opts' command.executable command.arguments
         progId = programId progInfo
-        defaultToLogPath serviceId = programLogDir progInfo </> serviceIdToOsString serviceId <.> "log"
-        logFile = fromMaybe defaultToLogPath serviceIdToLogPath service.serviceId
         opts' = opts
           { jobName = Just $ maybe "" (<> "-") opts.jobName
               <> programIdToOsString progId <> "-" <> serviceIdToOsString service.serviceId
@@ -367,11 +348,7 @@ slurmWorkerLauncher emailAddr workerCommand hyperionExec serverState holdPort sb
 
     -- Cancelling the service throws in the thread that uses the
     -- worker, and 'withLaunchedWorker' then cancels the job.
-    storeCancelAction :: ServiceId -> JobId -> IO () -> Process ()
-    storeCancelAction serviceId _ cancelService =
-      Server.storeCancelAction serverState serviceId cancelService
-
-    onServiceExit :: ServiceId -> Process ()
-    onServiceExit = Server.onServiceExit serverState
+    whileCancellable :: forall b . ServiceId -> IO () -> Process b -> Process b
+    whileCancellable = Server.whileCancellable server.state
 
     launchLogLevel = Log.Info

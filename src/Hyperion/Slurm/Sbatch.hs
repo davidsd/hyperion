@@ -104,8 +104,8 @@ defaultSbatchOptions = SbatchOptions
   }
 
 -- | Convert 'SbatchOptions' to command-line arguments for @sbatch@
-sBatchOptionArgs :: SbatchOptions -> [OsString]
-sBatchOptionArgs opts =
+sbatchOptionArgs :: SbatchOptions -> [OsString]
+sbatchOptionArgs opts =
   concat [ [opt, val] | (opt, Just val) <- optPairs ]
   -- A job that Slurm puts back in the queue starts a worker that its
   -- master no longer waits for, and the budget cannot follow it.
@@ -136,8 +136,8 @@ sBatchOptionArgs opts =
 -- itself accepts (@--mem 64G@). Do not use @option auto@ here: that parses via
 -- 'Read', which requires the value to be quoted as a Haskell string literal
 -- (@--mem '"64G"'@).
-sBatchOptionsParser :: Applicative.Parser SbatchOptions
-sBatchOptionsParser = do
+sbatchOptionsParser :: Applicative.Parser SbatchOptions
+sbatchOptionsParser = do
   jobName <- optional $ strOption $ short 'J' <> long "job-name" <> metavar "STRING"
   chdir <- optional $ strOption $ short 'D' <> long "chdir" <> metavar "PATH"
   output <- optional $ strOption $ short 'o' <> long "output" <> metavar "PATH"
@@ -207,7 +207,7 @@ sbatchScript opts script = do
       (ExitSuccess, Right j) -> return j
       _                      -> Log.throw (SbatchError (Right (exit, fromString out, fromString err)) input)
   where
-    sbatchArgs = sBatchOptionArgs opts
+    sbatchArgs = sbatchOptionArgs opts
     ofCallersJob name = "SLURM_" `isPrefixOf` name && name /= "SLURM_CONF"
     input = shellEsc "sbatch" sbatchArgs <> "\n" <> wrappedScript
     -- Other IO errors can come after sbatch has submitted the job, so

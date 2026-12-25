@@ -5,6 +5,7 @@ module Hyperion.Config where
 import Data.Time.Clock         (NominalDiffTime)
 import Data.Time.Format        (defaultTimeLocale, formatTime)
 import Data.Time.LocalTime     (getZonedTime)
+import Hyperion.CommandLine    (CommandLine)
 import Hyperion.Log            qualified as Log
 import Hyperion.OsPath         (OsPath, takeBaseName, takeDirectory, (<.>),
                                 (</>))
@@ -12,7 +13,7 @@ import Hyperion.OsString       (OsString, fromString)
 import Hyperion.ProgramId
 import Hyperion.Remote         (HostNameStrategy, defaultHostNameStrategy)
 import Hyperion.Slurm          qualified as Slurm
-import Hyperion.WorkerCommand  (defaultWorkerCommand)
+import Hyperion.Util           (Attempts (..), ConnectionAttempts (..))
 import Hyperion.WorkerCpuPool  (CommandTransport, defaultCommandTransport)
 import System.Directory.OsPath (copyFile, createDirectoryIfMissing)
 
@@ -46,23 +47,29 @@ data HyperionConfig = HyperionConfig
 -- | Global static (compile-time) configuration. This is directly accessible to the master and to the workers
 data HyperionStaticConfig = HyperionStaticConfig
   {
-    -- | The command used to run shell commands on remtoe nodes in a job. Usually can be safely set to
-    -- 'SSH Nothing'. See 'CommandTransport' for details.
-    commandTransport           :: CommandTransport
+    -- | How commands are run on the other nodes of a job. Usually 'defaultCommandTransport'
+    -- will do.
+    commandTransport       :: CommandTransport
     -- | The strategy for selecting our hostname. See 'HostNameStrategy' for details.
-  , hostNameStrategy           :: HostNameStrategy
-    -- | Timeout and number of retries for starting a node launcher on
-    -- one of the nodes of a job.
-  , nodeLauncherTimeoutRetries :: Maybe (NominalDiffTime, Int)
-    -- | Turns the command that runs the hyperion executable as a worker,
-    -- @(executable, arguments)@, into the command that starts the worker
-    -- on its node. It applies to every hyperion process that hyperion
-    -- starts: the process of a Slurm job, the node launchers, and the
-    -- workers they start. 'defaultWorkerCommand' runs the executable itself;
-    -- 'Hyperion.WorkerCommand.wrapWorkerCommand' runs it under another
-    -- program.
-  , workerCommand              :: (OsString, [OsString]) -> (OsString, [OsString])
+  , hostNameStrategy       :: HostNameStrategy
+    -- | How a job connects to the worker it starts on each of its other nodes, which
+    -- launches all further workers there.
+  , nodeLauncherConnection :: ConnectionAttempts
+    -- | A program that starts every worker: the worker's own command is
+    -- added to its arguments. For example @numactl --interleave=all@
+    -- spreads the memory of each worker evenly over the NUMA nodes of its
+    -- machine. It applies to every hyperion process that hyperion starts:
+    -- the process of a Slurm job, the node launchers, and the workers
+    -- they start. 'Nothing' runs the hyperion executable itself.
+  , workerWrapper          :: Maybe CommandLine
   }
+
+-- | How long a worker started on a node of a running job may take to
+-- connect. It waits in no queue, so one that takes longer is lost, and
+-- without a limit the job would wait for it until its own end. A program
+-- on a slow file system can take minutes to load.
+timeForJobWorkerToConnect :: NominalDiffTime
+timeForJobWorkerToConnect = 5 * 60
 
 -- | Default configuration, with all paths built form a single
 -- 'baseDirectory'
@@ -84,23 +91,24 @@ defaultHyperionStaticConfig :: HyperionStaticConfig
 defaultHyperionStaticConfig = HyperionStaticConfig
   { commandTransport           = defaultCommandTransport
   , hostNameStrategy           = defaultHostNameStrategy
-  , nodeLauncherTimeoutRetries = Nothing
-  , workerCommand              = defaultWorkerCommand
+  , nodeLauncherConnection     = MkConnectionAttempts
+      { timeout = timeForJobWorkerToConnect, attempts = AtMost 1 }
+  , workerWrapper              = Nothing
   }
 
 
--- | Returns the path to a new database, given 'Maybe' inital database filepath
--- and base directory
+-- | Makes the directory for a program's new database, copies the initial database there if
+-- one is given, and returns the path of the new database. Without an initial database the
+-- file is not created here: SQLite does that when it is first opened.
 --
 -- If 'ProgramId' id is @XXXXX@ and initial database filename is @original.sqlite@,
 -- then the new filename is @original-XXXXX.sqlite@. If initial database path is
 -- 'Nothing', then the filename is @XXXXX.sqlite@.
 --
--- The path is in subdirectory @YYYY-mm@ (determined by current date) of base directory.
---
--- If inital database is given, then the new database is initilized with its contents.
-newDatabasePath :: Maybe OsPath -> OsPath -> ProgramId -> IO OsPath
-newDatabasePath mOldDb baseDir progId = do
+-- The path is in subdirectory @YYYY-mm@ (determined by current date) of the given base
+-- directory.
+prepareDatabase :: Maybe OsPath -> OsPath -> ProgramId -> IO OsPath
+prepareDatabase mOldDb baseDir progId = do
   let base = case mOldDb of
         Nothing -> ""
         Just f  -> takeBaseName f <> "-"
@@ -116,7 +124,7 @@ newDatabasePath mOldDb baseDir progId = do
 
 -- | Given base directory and 'ProgramId' (@==XXXXX@), returns the @YYYY-mm/XXXXX@
 -- subdirectory of the base directory (determined by current date).
-timedProgramDir :: OsPath -> ProgramId -> IO OsPath
-timedProgramDir baseDir progId = do
+datedProgramDir :: OsPath -> ProgramId -> IO OsPath
+datedProgramDir baseDir progId = do
   date <- formatTime defaultTimeLocale "%Y-%m" <$> getZonedTime
   return $ baseDir </> fromString date </> programIdToOsString progId

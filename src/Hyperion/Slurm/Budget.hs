@@ -46,7 +46,7 @@
 module Hyperion.Slurm.Budget
   ( -- * The limit
     BudgetLimit
-  , budgetLimit
+  , limitInCoreHours
   , zeroBudget
   , limitAmount
     -- * The budget
@@ -67,7 +67,7 @@ module Hyperion.Slurm.Budget
   , Admission (..)
   , admission
   , newBudget
-  , accountOnce
+  , updateLedger
   , UnknownJobs (..)
   , withBudgetEvery
   ) where
@@ -114,8 +114,8 @@ newtype BudgetLimit = MkBudgetLimit CoreSeconds
 
 -- | A limit of the given number of core-hours, in whole core-seconds,
 -- or 'Nothing' if the number is not finite or is negative.
-budgetLimit :: Double -> Maybe BudgetLimit
-budgetLimit hours
+limitInCoreHours :: Double -> Maybe BudgetLimit
+limitInCoreHours hours
   | isNaN hours || isInfinite hours || hours < 0 = Nothing
   | otherwise = Just (MkBudgetLimit (MkCoreSeconds (floor (toRational hours * 3600))))
 
@@ -223,18 +223,18 @@ newBudget limit billingPerCpu = do
 
 -- | Runs an action with a new budget. While it runs, Slurm's accounting
 -- is asked about the jobs that have not ended, all in one call, at
--- intervals of 'secondsBetweenAccounts'. Throws 'SacctError' or
+-- intervals of 'timeBetweenUpdates'. Throws 'SacctError' or
 -- 'Hyperion.Slurm.BillingWeights.ScontrolError', before the action is
 -- run, if the accounting or the partitions' billing weights cannot be
 -- asked for.
 withBudget :: BudgetLimit -> (Budget -> IO a) -> IO a
-withBudget = withBudgetEvery timeBetweenAccounts
+withBudget = withBudgetEvery timeBetweenUpdates
 
 -- | A job that has ended frees the room it did not use within this
 -- time. One call of @sacct@ for all jobs in this time is a light load on
 -- the cluster's accounting.
-timeBetweenAccounts :: NominalDiffTime
-timeBetweenAccounts = 30
+timeBetweenUpdates :: NominalDiffTime
+timeBetweenUpdates = 30
 
 -- | 'withBudget' with the given interval between the questions to the accounting.
 withBudgetEvery :: NominalDiffTime -> BudgetLimit -> (Budget -> IO a) -> IO a
@@ -247,10 +247,10 @@ withBudgetEvery interval limit body = do
     then pure unweighted
     else checkSacctAnswers >> readBillingPerCpu
   budget <- newBudget limit billingPerCpu
-  withAsync (accountRepeatedly interval budget) $ \accounting -> do
+  withAsync (updateLedgerRepeatedly interval budget) $ \updating -> do
     -- An exception there is a bug, and it ends the program, for the
     -- same reason.
-    link (accounting :: Async ())
+    link (updating :: Async ())
     body budget `finally` logLedger budget
   where
     -- The jobs last told to shut down have not ended yet for the
@@ -261,14 +261,14 @@ withBudgetEvery interval limit body = do
       Log.info "Jobs that have not ended, and the core-hours they use at most"
         (Map.keys ledger.unended, inCoreHours (committed ledger - ledger.used))
 
-accountRepeatedly :: NominalDiffTime -> Budget -> IO a
-accountRepeatedly interval budget = go (MkUnknownJobs Set.empty)
+updateLedgerRepeatedly :: NominalDiffTime -> Budget -> IO a
+updateLedgerRepeatedly interval budget = go (MkUnknownJobs Set.empty)
   where
     -- The accounting lags a submission by a few seconds, so a job is
     -- reported only when it is unknown twice in a row.
     go (MkUnknownJobs unknownBefore) = do
       threadDelay (nominalDiffTimeToMicroseconds interval)
-      unknownNow <- try (accountOnce budget) >>= \case
+      unknownNow <- try (updateLedger budget) >>= \case
         Right (MkUnknownJobs unknown) -> do
           let unknownTwice = Set.intersection unknownBefore unknown
           unless (Set.null unknownTwice) $
@@ -288,8 +288,8 @@ newtype UnknownJobs = MkUnknownJobs (Set JobNumber)
 -- job that has ended is counted at what it used; another is counted at
 -- its time limit with the billing figure the accounting gives. Throws
 -- 'SacctError'.
-accountOnce :: Budget -> IO UnknownJobs
-accountOnce budget = do
+updateLedger :: Budget -> IO UnknownJobs
+updateLedger budget = do
   asked <- Map.keys . (.unended) <$> readLedger budget
   case NonEmpty.nonEmpty asked of
     Nothing -> pure (MkUnknownJobs Set.empty)
@@ -308,7 +308,7 @@ accountOnce budget = do
           Log.event "Job ended"
             [ "job"           .= jobNumberText job
             , "state"         .= how
-            , "coreHoursUsed" .= inCoreHours (costOf budget.billingPerCpu account)
+            , "coreHoursUsed" .= inCoreHours (jobCost budget.billingPerCpu account)
             ]
       when (after.used /= before.used) $
         Log.event "Budget"
@@ -331,8 +331,8 @@ coresBilledFor billingPerCpu account =
   fromInteger account.billing / billingPerCpuIn billingPerCpu account.partition
 
 -- | What a job that has ended cost.
-costOf :: BillingPerCpu -> JobAccount -> CoreSeconds
-costOf billingPerCpu account = costOfCores (coresBilledFor billingPerCpu account) account.elapsed
+jobCost :: BillingPerCpu -> JobAccount -> CoreSeconds
+jobCost billingPerCpu account = costOfCores (coresBilledFor billingPerCpu account) account.elapsed
 
 -- | The ledger after the accounting's word on one of its unended jobs.
 -- A job that is not among them is left alone.
@@ -345,7 +345,7 @@ recordAccount billingPerCpu job account ledger =
             { billedCores = coresBilledFor billingPerCpu account, timeLimit = unended.timeLimit }
       in ledger { unended = Map.insert job billed ledger.unended }
     (Just _, Ended _) -> ledger
-      { used    = ledger.used + costOf billingPerCpu account
+      { used    = ledger.used + jobCost billingPerCpu account
       , unended = Map.delete job ledger.unended
       }
 

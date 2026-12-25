@@ -30,7 +30,7 @@ import Data.Typeable           (Typeable)
 import GHC.IO.Handle.Lock      (LockMode (..), hTryLock, hUnlock)
 import Hyperion.Cluster        (HasProgramInfo (..), ProgramInfo (..))
 import Hyperion.Database       qualified as DB
-import Hyperion.ObjectId       (getObjectId, objectIdToOsString)
+import Hyperion.ObjectId       (getObjectId, objectDirName)
 import Hyperion.OsPath         (OsPath, (</>))
 import Hyperion.OsString       (toString, toText)
 import Hyperion.ProgramId      (programIdToOsString)
@@ -91,7 +91,7 @@ withWorkDir object go = do
   where
     newWorkDir programInfo obj = do
       objId <- getObjectId obj
-      pure (programInfo.programDataDir </> objectIdToOsString objId)
+      pure (programInfo.programDataDir </> objectDirName objId)
 
 -- | Another computation is using the directory.
 data WorkDirInUse = MkWorkDirInUse

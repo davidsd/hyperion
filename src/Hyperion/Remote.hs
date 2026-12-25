@@ -78,7 +78,7 @@ data HostNameStrategy
   | GetHostEntriesExternal
   | InterfaceSelector ([NetworkInterface] -> IO NetworkInterface)
 
--- | The default strategy is 'HostNameStrategy'
+-- | The default strategy is 'GetHostName'
 defaultHostNameStrategy :: HostNameStrategy
 defaultHostNameStrategy = GetHostName
 
@@ -151,8 +151,8 @@ runProcessLocalWithRT s rt process = do
 --
 -- NOTE: Some clusters, for example XSEDE's expanse cluster, cannot
 -- communicate between nodes using the output of 'getHostName'. In
--- such cases, one can try building with the flag
--- 'USE_EXTERNAL_HOSTNAME' which returns a different address.
+-- such cases, one can try the strategy 'GetHostEntriesExternal' or
+-- 'InterfaceSelector' (see 'useSubnet').
 runProcessLocalWithRT_ :: HostNameStrategy -> RemoteTable -> Process () -> IO ()
 runProcessLocalWithRT_ strategy rtable process = do
   host <- findHostName strategy

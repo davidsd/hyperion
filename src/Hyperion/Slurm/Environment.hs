@@ -1,17 +1,20 @@
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase            #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 
 module Hyperion.Slurm.Environment where
 
-import Control.Applicative       ((<|>))
-import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
-import Data.Maybe                (fromMaybe)
-import Data.Time.Clock           (UTCTime)
-import Data.Time.Clock.POSIX     (posixSecondsToUTCTime)
-import Hyperion.OsString         (OsString, fromString)
-import System.Environment        (lookupEnv)
-import System.Process            (readCreateProcess, shell)
-import Text.Read                 (readMaybe)
+import Control.Applicative           ((<|>))
+import Control.Exception             (throwIO)
+import Control.Monad.Trans.Maybe     (MaybeT (..), runMaybeT)
+import Data.Maybe                    (fromMaybe)
+import Data.Time.Clock               (UTCTime)
+import Data.Time.Clock.POSIX         (posixSecondsToUTCTime)
+import Hyperion.OsString             (OsString, fromString)
+import Hyperion.Slurm.BillingWeights (ScontrolError (..))
+import Hyperion.Slurm.Command        (runSlurmCommand)
+import System.Environment            (getEnv, lookupEnv)
+import Text.Read                     (readMaybe)
 
 -- | Returns number of tasks per node by reading system environment variables.
 -- If @SLURM_NTASKS_PER_NODE@ is defined, returns it. Otherwise, tries to compute
@@ -32,11 +35,14 @@ getNTasksPerNode =
       nNodes <- lookupInt "SLURM_JOB_NUM_NODES"
       return (nTasks `div` nNodes)
 
--- | Returns the contents of @SLURM_JOB_NODELIST@ as a list of nodes names
+-- | Returns the contents of @SLURM_JOB_NODELIST@ as a list of node names. Throws
+-- 'ScontrolError' if @scontrol@, which expands the list, gives no answer.
 getJobNodes :: IO [OsString]
 getJobNodes = do
-  out <- readCreateProcess (shell "scontrol show hostnames $SLURM_JOB_NODELIST") ""
-  pure $ map fromString $ lines out
+  nodeList <- getEnv "SLURM_JOB_NODELIST"
+  runSlurmCommand "scontrol" ["show", "hostnames", nodeList] >>= \case
+    Left failure -> throwIO (ScontrolFailed failure)
+    Right out    -> pure (map fromString (lines out))
 
 -- | Returns the value of @SLURMD_NODENAME@
 lookupHeadNode :: IO (Maybe OsString)

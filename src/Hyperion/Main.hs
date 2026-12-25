@@ -5,31 +5,29 @@
 
 module Hyperion.Main where
 
-import Control.Monad             (unless)
 import Control.Monad.Catch       (SomeException, try)
 import Data.Aeson                ((.=))
-import Data.Maybe                (isJust)
 import GHC.IO.Encoding           (setLocaleEncoding)
 import Hyperion.Cluster          (Cluster, ClusterEnv (..), ProgramInfo (..),
                                   newClusterEnv, runCluster,
-                                  runDBWithProgramInfo)
-import Hyperion.Command          (Worker (..), debugLogArg, workerOpts)
+                                  runDBWithProgramInfo, withWorkerExecutable)
 import Hyperion.Config           (HyperionConfig (..),
                                   HyperionStaticConfig (..))
 import Hyperion.Database         qualified as DB
 import Hyperion.Log              qualified as Log
 import Hyperion.OsPath           ((<.>))
 import Hyperion.OsString         (toString)
+import Hyperion.ProgramId (newProgramId)
 import Hyperion.Remote           (runProcessLocalWithRT)
-import Hyperion.Server           (newServerState, withHyperionServer)
-import Hyperion.Slurm.Budget     (BudgetLimit, budgetLimit, inCoreHours,
-                                  limitAmount, withBudget, zeroBudget)
+import Hyperion.Server           (HyperionServer (..), withHyperionServer)
+import Hyperion.Slurm.Budget     (BudgetLimit, inCoreHours, limitAmount,
+                                  limitInCoreHours, withBudget, zeroBudget)
 import Hyperion.Util             (getMemoryFields)
 import Hyperion.Worker           (WorkerEnd (..), initWorkerRemoteTable,
                                   runWorker, serviceNodeId)
+import Hyperion.WorkerCommand (WorkerArguments (..), debugLogArg, workerOpts)
 import Network.BSD               (getHostName)
 import Options.Applicative
-import System.Directory.OsPath   (removeFile)
 import System.Environment        (getEnvironment)
 import System.Exit               (exitFailure)
 import System.IO                 (hSetEncoding, stderr, stdout, utf8)
@@ -48,9 +46,9 @@ data HyperionOpts a =
                           -- its workers log, the limit on the cost of
                           -- the jobs it submits and program-specific
                           -- options
-  | HyperionWorker Worker -- ^ Constructor for the case of a worker
-                          -- process, holds 'Worker' which is parsed
-                          -- by 'workerOpts'
+  | HyperionWorker WorkerArguments
+                          -- ^ Constructor for the case of a worker
+                          -- process, parsed by 'workerOpts'
 
 
 -- | Main command-line option parser for 'hyperionMain'.  Returns a
@@ -88,7 +86,7 @@ hyperionOpts programOpts = subparser $ mconcat
     readLimit number = maybe
       (Left ("a number of core-hours is needed, finite and not negative, not `" <> number <> "'"))
       Right
-      (readMaybe number >>= budgetLimit)
+      (readMaybe number >>= limitInCoreHours)
 
 -- | Same as 'hyperionOpts' but with added @--help@ option and wrapped
 -- into 'ParserInfo' (by adding program description).  This now can be
@@ -119,17 +117,18 @@ withUtf8 action = do
 --      - Starts a hold server from "Hyperion.Server"
 --      - Uses 'DB.setupKeyValTable' to setup a "Hyperion.Database.KeyValMap" in the program database
 --      - Runs the supplied @'Cluster' ()@ action
---      - Cleans up the copy of the executable, if exists (see 'newClusterEnv').
+--      - Removes the copy of the executable, if there is one (see 'withWorkerExecutable'), also
+--        if the action failed
 --
 --  2. If command-line arguments start with command @worker@ then
 --
---      - Extracts 'Worker' from the rest of the command-line args.
+--      - Extracts 'WorkerArguments' from the rest of the command-line args.
 --      - Logs 'ServiceId' of the worker and the system environment to worker log file.
 --      - Runs @'runWorker' (...)@ that connects to the master and waits for a
---        'Hyperion.Remote.ShutDown' message, or for the master to be gone (see
+--        shut-down message, or for the master to be gone (see
 --        'runWorker' for details).
 --        While waiting, the master can run computations on the node. Low-level
---        functions for this are implemented in "Hyperion.Remote", and some
+--        functions for this are implemented in "Hyperion.Worker", and some
 --        higher-level functions in "Hyperion.HasWorkers"
 hyperionMain
   :: Show a
@@ -141,14 +140,14 @@ hyperionMain
 hyperionMain programOpts mkHyperionConfig hyperionStaticConfig clusterProgram = withUtf8 $
   execParser (opts programOpts) >>= \case
   HyperionWorker worker -> do
-    Log.setThreshold worker.workerLogThreshold
-    Log.redirectToFile worker.workerLogFile
-    Log.debug "Starting service" worker.workerService
+    Log.setThreshold worker.logThreshold
+    Log.redirectToFile worker.logFile
+    Log.debug "Starting service" worker.service
     Log.debug "Environment" =<< getEnvironment
-    let masterNodeId = serviceNodeId worker.workerService
+    let masterNodeId = serviceNodeId worker.service
     end <- runProcessLocalWithRT (hostNameStrategy hyperionStaticConfig)
       (initWorkerRemoteTable hyperionStaticConfig (Just masterNodeId))
-      (runWorker worker.workerService)
+      (runWorker worker.service)
     memoryFields <- getMemoryFields
     let reason = case end of
           ToldToShutDown -> "told to shut down"
@@ -172,22 +171,23 @@ hyperionMain programOpts mkHyperionConfig hyperionStaticConfig clusterProgram = 
     installHandler sigTERM (handleSignal "SIGTERM" sigTERM) Nothing
     installHandler sigINT  (handleSignal "SIGINT"  sigINT)  Nothing
 
-    serverState <- newServerState
-    withHyperionServer serverState $ \serverPort -> do
-      (clusterEnv, hyperionExecutable) <-
-        newClusterEnv hyperionConfig hyperionStaticConfig budget serverState serverPort
+    programId <- newProgramId
+    withHyperionServer $ \server ->
+      withWorkerExecutable hyperionConfig programId $ \workerExecutable -> do
+      clusterEnv <-
+        newClusterEnv hyperionConfig hyperionStaticConfig programId workerExecutable budget server
 
       let
         programInfo = clusterEnv.clusterProgramInfo
         masterLogFile = programInfo.programLogDir <.> "log"
       pid <- getProcessID
       let logMasterInfo = do
-            Log.info "Program id" programInfo.programId
+            Log.info "Program id" programId
             Log.info "Process id" pid
             Log.info "Host" =<< getHostName
             Log.info "Program arguments" args
             Log.info "Using database" programInfo.programDatabase
-            Log.info "Running server on port" serverPort
+            Log.info "Running server on port" server.port
             Log.info "Budget for Slurm jobs, in core-hours" (inCoreHours (limitAmount limit))
       logMasterInfo
       Log.info "Logging to" masterLogFile
@@ -197,8 +197,5 @@ hyperionMain programOpts mkHyperionConfig hyperionStaticConfig clusterProgram = 
       runDBWithProgramInfo programInfo DB.setupKeyValTable
       try (runCluster clusterEnv (clusterProgram args)) >>= \case
         Left (e :: SomeException) -> Log.throw e
-        Right () -> do
-          unless (isJust (hyperionCommand hyperionConfig)) $
-            removeFile hyperionExecutable
-          Log.info "Finished" programInfo.programId
+        Right ()                   -> Log.info "Finished" programId
     getMemoryFields >>= Log.event "Master ended"

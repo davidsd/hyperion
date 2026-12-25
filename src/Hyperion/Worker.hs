@@ -11,8 +11,6 @@ module Hyperion.Worker
   , WorkerConnectionTimeout
   , RemoteProcessRunner
   , Service(..)
-  , emptyStoreCancelAction
-  , emptyOnServiceExit
   , encodeService
   , decodeService
   , serviceNodeId
@@ -91,13 +89,12 @@ data WorkerConnectionTimeout = WorkerConnectionTimeout ServiceId
 
 -- | 'WorkerLauncher' type parametrized by a type for job id.
 data WorkerLauncher j = WorkerLauncher
-  { -- | A function that launches a worker for the given 'Service' and
-    -- supplies its job id to the given continuation. The first
-    -- argument is a custom serviceIdToLogPath function (in practice
-    -- it's overrideToLogPath).
-    withLaunchedWorker :: forall b . Maybe (ServiceId -> OsPath) -> Service -> (j -> Process b) -> Process b
-  -- | An optional function to override log path for a worker.
-  , overrideToLogPath  :: Maybe (ServiceId -> OsPath)
+  { -- | A function that launches a worker for the given 'Service', which
+    -- logs to the given file, and supplies its job id to the given
+    -- continuation.
+    withLaunchedWorker :: forall b . OsPath -> Service -> (j -> Process b) -> Process b
+    -- | The log file of a worker, given to 'withLaunchedWorker'.
+  , logPath            :: ServiceId -> OsPath
     -- | Timeout for the worker to connect. If the worker is launched
     -- into a Slurm queue, it may take a very long time to connect. In
     -- that case, it is recommended to set 'connectionTimeout' =
@@ -107,12 +104,11 @@ data WorkerLauncher j = WorkerLauncher
     -- like blocking before rerunning the remote process, or simply
     -- rethrowing the error.
   , onRemoteError      :: forall b . RemoteError -> Process b -> Process b
-    -- | Store an action that cancels the current worker by raising a
-    -- RemoteError in its thread. The stored action could be called by
-    -- some external process if there is a problem.
-  , storeCancelAction  :: ServiceId -> j -> IO () -> Process ()
-    -- | A hook to run an action when the given Service is finished.
-  , onServiceExit      :: ServiceId -> Process ()
+    -- | Runs the given process, which uses the worker. Another thread
+    -- may stop it meanwhile with the 'IO' action, which raises a
+    -- 'RemoteError' in the thread of the process. A launcher that lets
+    -- nobody do this just runs the process.
+  , whileCancellable   :: forall b . ServiceId -> IO () -> Process b -> Process b
     -- | The level at which the log says that a worker is started, has
     -- connected and is no longer used: 'Log.Info' if a worker is a Slurm
     -- job, 'Log.Debug' if there can be thousands of them in one job.
@@ -156,14 +152,6 @@ decodeService = decodeBinaryFromBase64
 -- | The 'NodeId' of the master associated with the given 'Service'
 serviceNodeId :: Service -> NodeId
 serviceNodeId = processNodeId . sendPortProcessId . sendPortId . workerInfoPort
-
--- | Ignore the given cancel action.
-emptyStoreCancelAction :: ServiceId -> j -> IO () -> Process ()
-emptyStoreCancelAction _ _ _ = pure ()
-
--- | Do nothing when the 'Service' is finished.
-emptyOnServiceExit :: ServiceId -> Process ()
-emptyOnServiceExit _ = pure ()
 
 -- | The main worker process.
 --
@@ -258,11 +246,10 @@ withWorkerOfId launcher serviceId go = do
   (workerInfoSendPort, workerInfoRecievePort) <- newChan
   let myService = MkService serviceId workerInfoSendPort
   -- Start a remote worker with instructions to contact this 'Service'
-  withLaunchedWorker launcher launcher.overrideToLogPath myService $ \jobId -> do
+  withLaunchedWorker launcher (launcher.logPath serviceId) myService $ \jobId -> do
     Log.valueAt launcher.launchLogLevel "Deployed worker" (serviceId, jobId)
     myThread <- liftIO myThreadId
     let cancelMe = throwTo myThread (RemoteError serviceId RemoteAsyncCancelled)
-    launcher.storeCancelAction serviceId jobId cancelMe
     let
       -- Wait for the worker to connect and send its 'WorkerInfo'
       acquireWorker = do
@@ -277,10 +264,10 @@ withWorkerOfId launcher serviceId go = do
       -- Send the 'ShutDown' message to the worker
       releaseWorker workerInfo = do
         Log.valueAt launcher.launchLogLevel "Worker finished" (serviceId, jobId)
-        launcher.onServiceExit serviceId
         sendChan workerInfo.workerControlSendPort ShutDown
       useWorker workerInfo = go workerInfo.workerNodeId
-    bracket acquireWorker releaseWorker useWorker
+    whileCancellable launcher serviceId cancelMe $
+      bracket acquireWorker releaseWorker useWorker
 
 -- * Functions related to running remote functions
 

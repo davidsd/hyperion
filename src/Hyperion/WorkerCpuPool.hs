@@ -7,6 +7,8 @@
 module Hyperion.WorkerCpuPool
   ( CommandTransport (..)
   , defaultCommandTransport
+  , defaultSshCommand
+  , defaultSrunCommand
   , NumCPUs
   , SSHError
   , WorkerAddr(..)
@@ -29,12 +31,13 @@ import Data.Binary                 (Binary)
 import Data.List.Extra             (maximumOn)
 import Data.Map.Strict             (Map)
 import Data.Map.Strict             qualified as Map
-import Data.Maybe                  (fromMaybe)
 import GHC.Generics                (Generic)
+import Hyperion.CommandLine        (CommandLine (..))
 import Hyperion.Log                qualified as Log
 import Hyperion.OsString           (OsString, fromString, toString)
 import Hyperion.Slurm              qualified as Slurm
-import Hyperion.Util               (retryRepeated, runCmdLocalAsync, shellEsc)
+import Hyperion.Util               (Attempts (..), retryRepeated,
+                                    runCmdLocalAsync, shellEsc)
 import System.Exit                 (ExitCode (..))
 import System.Process              (proc, readCreateProcessWithExitCode)
 
@@ -133,42 +136,42 @@ data SSHError =
   SSHError OsString (ExitCode, OsString, OsString)
   deriving (Show, Exception)
 
--- | The type for the command used in order to run processes on
--- another node. Can be @ssh$ or @srun$ with custom or default
--- arguments. If a 'Just' value, then the first 'String' gives the
--- name of @ssh@ or@srun@ executable, e.g. @\"ssh\"@, and the list of
--- 'String's gives the options to pass to the executable. For example,
--- with 'CommandTransport' given by @SSH $ Just (\"XX\", [\"-a\",
--- \"-b\"])@, @ssh@ is run as
+-- | The command used to run processes on another node, with the options for it. With
+-- @SSH MkCommandLine { executable = \"XX\", arguments = [\"-a\", \"-b\"] }@ it is
 --
 -- > XX -a -b <addr> <command>
 --
 -- where @\<addr\>@ is the remote address and @\<command\>@ is the command we need
--- to run there.
+-- to run there. With the same after 'SRun' it is
 --
--- For @ssh@, the value of 'Nothing' is equivalent to using
+-- > XX -a -b --nodelist <addr> <command>
+data CommandTransport
+  = SSH CommandLine
+  | SRun CommandLine
+  deriving (Eq, Ord, Show, Generic, Binary, FromJSON, ToJSON)
+
+-- | 'SSH' with 'defaultSshCommand'.
+defaultCommandTransport :: CommandTransport
+defaultCommandTransport = SSH defaultSshCommand
+
+-- | > ssh -f -o "UserKnownHostsFile /dev/null"
 --
--- > ssh -f -o "UserKnownHostsFile /dev/null" <addr> <command>
---
--- We need @-o \"...\"@ option to deal with host key verification
--- failures. We use @-f@ to force @ssh@ to go to the background before executing
--- the @sh@ call. This allows for a faster return from 'readCreateProcessWithExitCode'.
+-- The option @-o@ deals with host key verification failures. With @-f@ @ssh@ goes to
+-- the background before executing the @sh@ call. This allows for a faster return from
+-- 'readCreateProcessWithExitCode'.
 --
 -- Note that @\"UserKnownHostsFile \/dev\/null\"@ doesn't seem to work on Helios.
 -- Using instead @\"StrictHostKeyChecking=no\"@ seems to work.
---
--- TODO: add @srun@ documentation
-data CommandTransport
-  = SSH (Maybe (OsString, [OsString]))
-  | SRun (Maybe (OsString, [OsString]))
-  deriving (Eq, Ord, Show, Generic, Binary, FromJSON, ToJSON)
+defaultSshCommand :: CommandLine
+defaultSshCommand = MkCommandLine
+  { executable = "ssh", arguments = ["-f", "-o", "UserKnownHostsFile /dev/null"] }
 
--- | Default CommandTransport. Uses SSH as
---
--- > ssh -f -o "UserKnownHostsFile /dev/null" <addr> <command>
---
-defaultCommandTransport :: CommandTransport
-defaultCommandTransport = SSH Nothing
+-- | > srun --external-launcher --nodes=1 --ntasks=1 --immediate
+defaultSrunCommand :: CommandLine
+defaultSrunCommand = MkCommandLine
+  { executable = "srun"
+  , arguments  = ["--external-launcher", "--nodes=1", "--ntasks=1", "--immediate"]
+  }
 
 -- | Runs a given command on remote host (with address given by the first 'String') with the
 -- given arguments via @ssh@ using the 'CommandTransport'. Makes at most 10 attempts via 'retryRepeated'.
@@ -180,26 +183,17 @@ defaultCommandTransport = SSH Nothing
 --
 -- @ssh@ is invoked to run @sh@ that calls @nohup@ to run the supplied command
 -- in background.
-remoteRunCmd :: OsString -> CommandTransport -> (OsString, [OsString]) -> IO ()
-remoteRunCmd addr (SSH sshCmd) (cmd, args) =
-  retryRepeated 10 (try @IO @SSHError) $ do
-    (exit, out, err) <- readCreateProcessWithExitCode (proc (toString ssh) sshArgs) ""
+remoteRunCmd :: OsString -> CommandTransport -> CommandLine -> IO ()
+remoteRunCmd addr (SSH ssh) command =
+  retryRepeated (AtMost 10) (try @IO @SSHError) $ do
+    (exit, out, err) <- readCreateProcessWithExitCode (proc (toString ssh.executable) sshArgs) ""
     case exit of
       ExitSuccess -> return ()
       _           -> Log.throw (SSHError addr (exit, fromString out, fromString err))
   where
-    (ssh, sshOpts) = fromMaybe defaultCmd sshCmd
-    sshArgs = map toString $
-      sshOpts
-      -- NB: without /dev/null, nohup waits in some cases, e.g. ("sleep", ["5s"])
-        ++ [addr, shellEsc "sh" ["-c", shellEsc "nohup" (cmd : args) <> " >/dev/null 2>&1 </dev/null &"]]
-    -- update the haddock above if changing this default.
-    defaultCmd = ("ssh", ["-f", "-o", "UserKnownHostsFile /dev/null"])
-remoteRunCmd addr (SRun srunCmd) (cmd, args) = runCmdLocalAsync (srun, srunArgs)
-  where
-    (srun, srunOpts) = fromMaybe defaultCmd srunCmd
-    srunArgs = srunOpts ++ ["--nodelist", addr, cmd] ++ args
-    -- update the haddock above if changing this default.
-    defaultCmd =
-      ( "srun"
-      , ["--external-launcher", "--nodes=1", "--ntasks=1", "--immediate"])
+    sshArgs = map toString $ ssh.arguments ++ [addr, shellEsc "sh" ["-c", inBackground]]
+    -- NB: without /dev/null, nohup waits in some cases, e.g. for sleep 5s
+    inBackground = shellEsc "nohup" (command.executable : command.arguments)
+      <> " >/dev/null 2>&1 </dev/null &"
+remoteRunCmd addr (SRun srun) command = runCmdLocalAsync srun
+  { arguments = srun.arguments ++ ["--nodelist", addr, command.executable] ++ command.arguments }

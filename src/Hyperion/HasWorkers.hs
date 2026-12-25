@@ -17,7 +17,7 @@ import Hyperion.Worker             (RemoteProcessRunner, WorkerLauncher,
 
 -- | A class for monads that can run things in the 'Process' monad,
 -- and have access to a 'WorkerLauncher'. An instance of 'HasWorkers'
--- can use 'remoteBind' and 'remoteEval' to run computations in worker
+-- can use 'withRemoteRun' and 'remoteEval' to run computations in worker
 -- processes at remote locations.
 class (MonadBase Process m, MonadUnliftProcess m, MonadIO m) => HasWorkers m where
   getWorkerLauncher :: m (WorkerLauncher JobId)

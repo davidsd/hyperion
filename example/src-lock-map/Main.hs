@@ -11,6 +11,7 @@ import Control.Monad.Reader        (local)
 import Control.Monad.Trans         (lift)
 import Data.Text                   qualified as Text
 import Hyperion
+import Hyperion.CommandLine (CommandLine (..))
 import Hyperion.LockMap            qualified as LM
 import Hyperion.Log                qualified as Log
 import Hyperion.OsPath             (OsPath)
@@ -80,7 +81,7 @@ remoteGetGreetings = remoteEvalJob . ptrAp (static getGreetings) . cPure
 
 -- | Compute greetings concurrently in separate Slurm jobs and print them
 printGreetings :: HelloOptions -> Cluster ()
-printGreetings options = local (setJobType (MPIJob 2 2)) $ do
+printGreetings options = local (setJobNodes MkJobNodes { nodes = 2, tasksPerNode = 2 }) $ do
   lift getMasterNodeId >>= Log.info "My remote context is "
   let
 --    greetingsC = Concurrently (remoteGetGreetings (names options))
@@ -106,5 +107,6 @@ helloOpts = HelloOptions
 main :: IO ()
 main = hyperionMain helloOpts (
   \o -> (defaultHyperionConfig . workDir $ o)
-  ) (defaultHyperionStaticConfig {commandTransport = SSH $ Just ("ssh", ["-f", "-o", "StrictHostKeyChecking no"])})
+  ) (defaultHyperionStaticConfig { commandTransport = SSH MkCommandLine
+    { executable = "ssh", arguments = ["-f", "-o", "StrictHostKeyChecking no"] } })
   printGreetings

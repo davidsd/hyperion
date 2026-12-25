@@ -20,13 +20,14 @@ library
       Hyperion
       Hyperion.CallClosure
       Hyperion.Cluster
-      Hyperion.Command
+      Hyperion.CommandLine
       Hyperion.Concurrent
       Hyperion.Config
       Hyperion.Database
       Hyperion.Database.HasDB
       Hyperion.Database.KeyValMap
       Hyperion.ExtVar
+      Hyperion.File
       Hyperion.HasWorkers
       Hyperion.Job
       Hyperion.LockMap
@@ -46,6 +47,7 @@ library
       Hyperion.Slurm.Command
       Hyperion.Slurm.Environment
       Hyperion.Slurm.JobId
+      Hyperion.Slurm.JobNodes
       Hyperion.Slurm.Sacct
       Hyperion.Slurm.Sbatch
       Hyperion.Slurm.Scancel

@@ -1,4 +1,5 @@
 {-# LANGUAGE DataKinds           #-}
+{-# LANGUAGE NoFieldSelectors    #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings   #-}
 {-# LANGUAGE TypeFamilies        #-}
@@ -9,22 +10,23 @@
 -- server on the command line via curl.
 
 module Hyperion.Server
-  ( ServerState
-  , blockUntilRetried
-  , storeCancelAction
-  , onServiceExit
+  ( HyperionServer (..)
   , withHyperionServer
+  , ServerState
   , newServerState
+  , blockUntilRetried
+  , whileCancellable
+  , listCancels
   ) where
 
 import Control.Concurrent.MVar     (MVar, newEmptyMVar, readMVar, tryPutMVar)
 import Control.Concurrent.STM      (atomically)
 import Control.Concurrent.STM.TVar (TVar, modifyTVar, newTVarIO, readTVarIO, stateTVar)
-import Control.Monad               (when)
+import Control.Monad               (filterM, when)
+import Control.Monad.Catch (MonadMask, bracket_)
 import Control.Monad.IO.Class      (MonadIO, liftIO)
 import Data.Map                    (Map)
 import Data.Map                    qualified as Map
-import Data.Maybe                  (catMaybes)
 import Hyperion.Log                qualified as Log
 import Hyperion.ServiceId          (ServiceId (..))
 import Network.Wai                 ()
@@ -61,11 +63,13 @@ newServerState =
 
 server :: ServerState -> Server HyperionApi
 server state =
-  retryService state
+  (\serviceId -> onlyIf serviceId <$> retryService state serviceId)
   :<|> retryAll state
   :<|> listRetries state
-  :<|> cancelService state
+  :<|> (\serviceId -> onlyIf serviceId <$> cancelService state serviceId)
   :<|> listCancels state
+  where
+    onlyIf serviceId wasThere = if wasThere then Just serviceId else Nothing
 
 listRetries :: MonadIO m => ServerState -> m [ServiceId]
 listRetries state =
@@ -74,9 +78,10 @@ listRetries state =
 retryAll :: MonadIO m => ServerState -> m [ServiceId]
 retryAll state = do
   services <- listRetries state
-  fmap catMaybes $ mapM (retryService state) services
+  filterM (retryService state) services
 
-retryService :: MonadIO m => ServerState -> ServiceId -> m (Maybe ServiceId)
+-- | Releases the hold of the given service. The result says whether there was one.
+retryService :: MonadIO m => ServerState -> ServiceId -> m Bool
 retryService state serviceId = liftIO $ do
   serviceMap <- readTVarIO state.holdMap
   case Map.lookup serviceId serviceMap of
@@ -84,8 +89,8 @@ retryService state serviceId = liftIO $ do
       unblocked <- tryPutMVar holdVar ()
       when (not unblocked) $ Log.warn "Service already unblocked" serviceId
       atomically $ modifyTVar state.holdMap (Map.delete serviceId)
-      return (Just serviceId)
-    Nothing -> return Nothing
+      return True
+    Nothing -> return False
 
 -- | Start a hold associated to the given service. Returns an IO action
 -- that blocks until the hold is released
@@ -99,9 +104,8 @@ blockUntilRetried state serviceId = liftIO $ do
 -- | Lookup the given serviceId in the cancelMap and run the
 -- associated action if it exists. We also remove the action from the
 -- cancelMap so that it cannot be run twice (which would result in an
--- error). A 'Just' return value indicates a successful
--- cancellation. 'Nothing' indicates that no cancel action was found.
-cancelService :: MonadIO m => ServerState -> ServiceId -> m (Maybe ServiceId)
+-- error). The result says whether there was one.
+cancelService :: MonadIO m => ServerState -> ServiceId -> m Bool
 cancelService state serviceId = liftIO $ do
   maybeCancelAction <- atomically $
     stateTVar state.cancelMap $ \m ->
@@ -109,29 +113,40 @@ cancelService state serviceId = liftIO $ do
   case maybeCancelAction of
     Just action -> do
       action
-      pure (Just serviceId)
-    Nothing -> pure Nothing
+      pure True
+    Nothing -> pure False
 
 -- | List all the ServiceId's that can be cancelled
 listCancels :: MonadIO m => ServerState -> m [ServiceId]
 listCancels state =
   liftIO $ fmap Map.keys (readTVarIO state.cancelMap)
 
+-- | Runs the given action for the service. Meanwhile the server's "cancel" for the service
+-- runs the given 'IO' action, which is to stop it.
+whileCancellable :: (MonadIO m, MonadMask m) => ServerState -> ServiceId -> IO () -> m a -> m a
+whileCancellable state serviceId cancelAction =
+  bracket_ (storeCancelAction state serviceId cancelAction) (deleteCancelAction state serviceId)
+
 -- | Store the given action in the cancelMap
 storeCancelAction :: MonadIO m => ServerState -> ServiceId -> IO () -> m ()
-storeCancelAction state serviceId cancelAction = liftIO $ 
+storeCancelAction state serviceId cancelAction = liftIO $
   atomically $ modifyTVar state.cancelMap (Map.insert serviceId cancelAction)
 
 -- | Remove the associated action from the cancelMap
-onServiceExit :: MonadIO m => ServerState -> ServiceId -> m ()
-onServiceExit state serviceId = liftIO $
+deleteCancelAction :: MonadIO m => ServerState -> ServiceId -> m ()
+deleteCancelAction state serviceId = liftIO $
   atomically $ modifyTVar state.cancelMap (Map.delete serviceId)
 
--- | Start the hold server on an available port and pass the port
--- number to the given action. The server is killed after the action
--- finishes.
---
-withHyperionServer :: ServerState -> (Int -> IO a) -> IO a
-withHyperionServer state = Warp.withApplication (pure app)
-  where
-    app = serve (Proxy @HyperionApi) (server state)
+-- | A running server.
+data HyperionServer = MkHyperionServer
+  { state :: ServerState
+  , port  :: Int
+  }
+
+-- | Start the hold server on an available port and pass it to the
+-- given action. The server is killed after the action finishes.
+withHyperionServer :: (HyperionServer -> IO a) -> IO a
+withHyperionServer go = do
+  state <- newServerState
+  Warp.withApplication (pure (serve (Proxy @HyperionApi) (server state))) $ \port ->
+    go MkHyperionServer { state = state, port = port }

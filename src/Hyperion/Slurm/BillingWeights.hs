@@ -77,11 +77,12 @@ parseBillingPerCpu :: Text -> Either ScontrolError BillingPerCpu
 parseBillingPerCpu = fmap (MkBillingPerCpu . Map.fromList . concat) . traverse partition . T.lines
   where
     partition :: Text -> Either ScontrolError [(Text, Rational)]
-    partition line = case (valuesOf "PartitionName=" line, valuesOf "TRESBillingWeights=" line) of
-      ([], []) | T.null (T.strip line) -> Right []
-      ([_], [])           -> Right []
-      ([name], [weights]) -> maybe [] (\weight -> [(name, weight)]) <$> cpuWeight line weights
-      _ -> unreadable line "not one partition's name and at most one list of weights"
+    partition line =
+      case (valuesForKey "PartitionName=" line, valuesForKey "TRESBillingWeights=" line) of
+        ([], []) | T.null (T.strip line) -> Right []
+        ([_], [])           -> Right []
+        ([name], [weights]) -> maybe [] (\weight -> [(name, weight)]) <$> cpuWeight line weights
+        _ -> unreadable line "not one partition's name and at most one list of weights"
 
     -- The weight of a CPU in a list such as @cpu=3600,mem=1800.00G,node=0@,
     -- if the list has one and it is not zero.
@@ -99,5 +100,5 @@ parseBillingPerCpu = fmap (MkBillingPerCpu . Map.fromList . concat) . traverse p
     unreadable line why = Left (ScontrolUnreadable line why)
 
     -- The values of the entries of a line that begin with the given key.
-    valuesOf :: Text -> Text -> [Text]
-    valuesOf key line = [ value | Just value <- map (T.stripPrefix key) (T.words line) ]
+    valuesForKey :: Text -> Text -> [Text]
+    valuesForKey key line = [ value | Just value <- map (T.stripPrefix key) (T.words line) ]

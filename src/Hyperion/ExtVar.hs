@@ -193,12 +193,14 @@ makeExtVar m = do
 killExtVar :: forall a . (Binary a, Typeable a) => ExtVar a -> Process ()
 killExtVar (MkExtVar nid name) = nsendRemote nid name $ Shutdown @a
 
-withSelf
+-- | Sends the message, which contains the channel for the answer, to the server underlying
+-- the 'ExtVar', and waits for the answer.
+request
   :: (Binary b, Typeable b, Binary a, Typeable a)
   => ExtVar a
   -> (SendPort b -> ExtVarMessage a)
   -> Process b
-withSelf (MkExtVar nid name) mkMessage = do
+request (MkExtVar nid name) mkMessage = do
   (sendSelf, recvSelf) <- newChan
   nsendRemote nid name (encode (mkMessage sendSelf))
   receiveChan recvSelf
@@ -239,22 +241,22 @@ withSelf (MkExtVar nid name) mkMessage = do
 -- functions like 'takeExtVar'.
 --
 takeExtVar :: (Binary a, Typeable a) => ExtVar a -> Process a
-takeExtVar eVar = withSelf eVar Take
+takeExtVar eVar = request eVar Take
 
 tryTakeExtVar :: (Binary a, Typeable a) => ExtVar a -> Process (Maybe a)
-tryTakeExtVar eVar = withSelf eVar TryTake
+tryTakeExtVar eVar = request eVar TryTake
 
 putExtVar :: (Binary a, Typeable a) => ExtVar a -> a -> Process ()
-putExtVar eVar a = withSelf eVar $ Put a
+putExtVar eVar a = request eVar $ Put a
 
 tryPutExtVar :: (Binary a, Typeable a) => ExtVar a -> a -> Process Bool
-tryPutExtVar eVar a = withSelf eVar $ TryPut a
+tryPutExtVar eVar a = request eVar $ TryPut a
 
 readExtVar :: (Binary a, Typeable a) => ExtVar a -> Process a
-readExtVar eVar = withSelf eVar Read
+readExtVar eVar = request eVar Read
 
 tryReadExtVar :: (Binary a, Typeable a) => ExtVar a -> Process (Maybe a)
-tryReadExtVar eVar = withSelf eVar TryRead
+tryReadExtVar eVar = request eVar TryRead
 
 withExtVar :: (Binary a, Typeable a) => ExtVar a -> (a -> Process b) -> Process b
 withExtVar eVar = bracket (takeExtVar eVar) (putExtVar eVar)
