@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -fplugin=Hyperion.Static.Plugin #-}
 {-# LANGUAGE DeriveAnyClass     #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE NoFieldSelectors   #-}
@@ -9,10 +10,9 @@ module Hyperion.CommandLine
 
 import Data.Aeson      (FromJSON, ToJSON)
 import Data.Binary     (Binary)
-import Data.Constraint (Dict (..))
 import GHC.Generics    (Generic)
 import Hyperion.OsPath (OsPath, OsString)
-import Hyperion.Static (Static (..))
+import Hyperion.Static (Static)
 
 -- | A program and what it is run with. No shell reads it, so nothing in it is quoted.
 data CommandLine = MkCommandLine
@@ -21,6 +21,4 @@ data CommandLine = MkCommandLine
   , arguments  :: [OsString]
   }
   deriving stock (Eq, Ord, Show, Generic)
-  deriving anyclass (Binary, FromJSON, ToJSON)
-
-instance Static (Binary CommandLine) where closureDict = static Dict
+  deriving anyclass (Binary, FromJSON, ToJSON, Static Binary)

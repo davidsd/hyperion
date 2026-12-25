@@ -1,19 +1,10 @@
-{-# LANGUAGE ConstraintKinds            #-}
-{-# LANGUAGE DataKinds                  #-}
-{-# LANGUAGE DeriveAnyClass             #-}
-{-# LANGUAGE DeriveGeneric              #-}
-{-# LANGUAGE DerivingStrategies         #-}
-{-# LANGUAGE FlexibleContexts           #-}
-{-# LANGUAGE FlexibleInstances          #-}
-{-# LANGUAGE GADTs                      #-}
-{-# LANGUAGE GeneralizedNewtypeDeriving #-}
-{-# LANGUAGE KindSignatures             #-}
-{-# LANGUAGE OverloadedStrings          #-}
-{-# LANGUAGE PolyKinds                  #-}
-{-# LANGUAGE RankNTypes                 #-}
-{-# LANGUAGE ScopedTypeVariables        #-}
-{-# LANGUAGE StaticPointers             #-}
-{-# LANGUAGE TypeApplications           #-}
+{-# OPTIONS_GHC -fplugin=Hyperion.Static.Plugin #-}
+{-# LANGUAGE DataKinds          #-}
+{-# LANGUAGE DeriveAnyClass     #-}
+{-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE GADTs              #-}
+{-# LANGUAGE OverloadedStrings  #-}
+{-# LANGUAGE StaticPointers     #-}
 
 module Main where
 
@@ -43,19 +34,13 @@ sayHelloRemote a =
   remoteEval $
   static (withDict sayHello :: Dict (Show b) -> b -> Process String) `cAp` closureDict `cAp` cPure a
 
--- | Here's an example of providing the 'Static' instances
-data Bar = MkBar
-  deriving (Eq, Ord, Show, Generic, Binary)
-
--- | The instances are trivial since GHC can supply the 'Show Bar'
--- constraint automatically. But because of the 'static' keyword, we
--- must still write them. This could in principle be automated with
--- TemplateHaskell, as in
--- https://hackage.haskell.org/package/static-closure-0.1.0.0/docs/Control-Static-Closure-TH.html
+-- | Here's an example of providing the 'Static' instances. They are
+-- trivial, since GHC can supply the 'Show Bar' constraint automatically,
+-- so the plugin 'Hyperion.Static.Plugin' writes them.
 --
 -- With these instances we can use 'sayHelloRemote' with Bar.
-instance Static (Show Bar) where closureDict = static Dict
-instance Static (Binary Bar) where closureDict = static Dict
+data Bar = MkBar
+  deriving (Eq, Ord, Show, Generic, Binary, Static Show, Static Binary)
 
 -- | Optionally, using withClosureDict, we can also supply 'Static'
 -- instances "on the fly".
@@ -79,13 +64,8 @@ sayHelloRemoteFoo =
 -- is useful for...)
 newtype IntLabeled j = MkIntLabeled Int
   deriving (Eq, Ord, Show, Generic)
-  deriving anyclass (Binary)
+  deriving anyclass (Binary, Static Binary)
   deriving newtype (Num)
-
--- | We can take advantage of 'KnownNat j => Static
--- (KnownNat j)' to get a serializable dictionary.
-instance Typeable (IntLabeled j) => Static (Binary (IntLabeled j)) where
-  closureDict = static Dict
 
 -- | An IntLabeled equal to its label
 tautology :: forall j . KnownNat j => IntLabeled j

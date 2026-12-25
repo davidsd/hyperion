@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -fplugin=Hyperion.Static.Plugin #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE StaticPointers    #-}
 
@@ -27,7 +28,7 @@ import Data.String                    (IsString (..))
 import Data.Text                      (Text)
 import Data.Text                      qualified as Text
 import Data.Text.Conversions          (ToText (..))
-import Hyperion.Static                (Dict (..), Static, closureDict)
+import Hyperion.Static                (Static)
 import System.OsString
 import System.OsString.Internal.Types (OsString (..), PosixString (..))
 import Text.Read                      (Read (..))
@@ -46,8 +47,7 @@ instance Binary OsString where
   put (OsString s) = put s
   get = OsString <$> get
 
-instance Static (Binary OsString) where
-  closureDict = static Dict
+deriving instance Static (Binary OsString)
 
 instance ToJSON OsString where
   toJSON = toJSON . unsafeDecodeUtf

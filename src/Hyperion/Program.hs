@@ -58,7 +58,7 @@ import GHC.IO.Exception           (IOErrorType (ResourceVanished))
 import Hyperion.Log               qualified as Log
 import Hyperion.OsPath            (OsPath, isAbsolute)
 import Hyperion.OsString          (OsString, fromString, toString)
-import Hyperion.Static            (Dict (..), Static (..))
+import Hyperion.Static            (Static)
 import Hyperion.Util              (nominalDiffTimeToMicroseconds)
 import System.Directory.OsPath    qualified as Directory
 import System.Environment         (getEnvironment)

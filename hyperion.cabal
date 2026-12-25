@@ -5,7 +5,7 @@ cabal-version: 1.12
 -- see: https://github.com/sol/hpack
 
 name:           hyperion
-version:        0.2.0.0
+version:        0.3.0.0
 author:         David Simmons-Duffin
 maintainer:     davidsd@gmail.com
 license:        MIT
@@ -89,7 +89,7 @@ library
     , file-io
     , filepath
     , hyperion-static
-    , hyperion-static-plugin
+    , hyperion-static-plugin >=0.2
     , lens
     , mime-mail
     , mtl
@@ -166,6 +166,7 @@ executable example-polymorphic-remote
     , containers
     , hyperion
     , hyperion-static
+    , hyperion-static-plugin >=0.2
     , text
   default-language: GHC2021
 

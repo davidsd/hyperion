@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -fplugin=Hyperion.Static.Plugin #-}
 {-# LANGUAGE DeriveAnyClass      #-}
 {-# LANGUAGE DerivingStrategies  #-}
 {-# LANGUAGE LambdaCase          #-}
@@ -17,7 +18,6 @@ import Control.Monad.IO.Class           (MonadIO, liftIO)
 import Control.Monad.Reader             (ReaderT, runReaderT)
 import Data.Aeson                       (FromJSON, ToJSON)
 import Data.Binary                      (Binary)
-import Data.Constraint                  (Dict (..))
 import Data.Text                        qualified as Text
 import Data.Time.Clock                  (NominalDiffTime)
 import GHC.Generics                     (Generic)
@@ -45,7 +45,7 @@ import Hyperion.Slurm.Budget            (Budget, jobSize, submitWithin)
 import Hyperion.Slurm.JobId             (JobNumber)
 import Hyperion.Slurm.JobNodes          (JobNodes (..))
 import Hyperion.Slurm.Scancel           (ScancelError, scancel)
-import Hyperion.Static                  (Static (..))
+import Hyperion.Static                  (Static)
 import Hyperion.TokenPool               (TokenPool, newTokenPool, withToken)
 import Hyperion.Util                    (emailError, retryExponential,
                                          savedExecutable)
@@ -132,9 +132,7 @@ data ProgramInfo = ProgramInfo
   , programDatabase :: OsPath
   , programLogDir   :: OsPath
   , programDataDir  :: OsPath
-  } deriving (Eq, Ord, Show, Generic, Binary, FromJSON, ToJSON)
-
-instance Static (Binary ProgramInfo) where closureDict = static Dict
+  } deriving (Eq, Ord, Show, Generic, Binary, FromJSON, ToJSON, Static Binary)
 
 -- | The environment for 'Cluster' monad.
 data ClusterEnv = ClusterEnv

@@ -3,7 +3,6 @@
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings   #-}
 {-# LANGUAGE TypeFamilies        #-}
-{-# LANGUAGE TypeOperators       #-}
 
 -- | The Server allows a user to perform actions in a running Hyperion
 -- program via a web api. For example, one can communicate with the
@@ -21,9 +20,10 @@ module Hyperion.Server
 
 import Control.Concurrent.MVar     (MVar, newEmptyMVar, readMVar, tryPutMVar)
 import Control.Concurrent.STM      (atomically)
-import Control.Concurrent.STM.TVar (TVar, modifyTVar, newTVarIO, readTVarIO, stateTVar)
+import Control.Concurrent.STM.TVar (TVar, modifyTVar, newTVarIO, readTVarIO,
+                                    stateTVar)
 import Control.Monad               (filterM, when)
-import Control.Monad.Catch (MonadMask, bracket_)
+import Control.Monad.Catch         (MonadMask, bracket_)
 import Control.Monad.IO.Class      (MonadIO, liftIO)
 import Data.Map                    (Map)
 import Data.Map                    qualified as Map

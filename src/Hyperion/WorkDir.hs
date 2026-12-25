@@ -1,10 +1,10 @@
-{-# LANGUAGE DeriveAnyClass             #-}
-{-# LANGUAGE DerivingStrategies         #-}
-{-# LANGUAGE GeneralizedNewtypeDeriving #-}
-{-# LANGUAGE NoFieldSelectors           #-}
-{-# LANGUAGE OverloadedRecordDot        #-}
-{-# LANGUAGE OverloadedStrings          #-}
-{-# LANGUAGE StaticPointers             #-}
+{-# OPTIONS_GHC -fplugin=Hyperion.Static.Plugin #-}
+{-# LANGUAGE DeriveAnyClass      #-}
+{-# LANGUAGE DerivingStrategies  #-}
+{-# LANGUAGE NoFieldSelectors    #-}
+{-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE OverloadedStrings   #-}
+{-# LANGUAGE StaticPointers      #-}
 
 -- | Work directories: one for each computation, which only that computation may use
 -- while it runs.
@@ -34,7 +34,7 @@ import Hyperion.ObjectId       (getObjectId, objectDirName)
 import Hyperion.OsPath         (OsPath, (</>))
 import Hyperion.OsString       (toString, toText)
 import Hyperion.ProgramId      (programIdToOsString)
-import Hyperion.Static         (Dict (..), Static (..))
+import Hyperion.Static         (Static)
 import Network.BSD             (getHostName)
 import System.Directory.OsPath (createDirectoryIfMissing)
 import System.IO               (Handle, hClose, hFlush, hSetFileSize)
@@ -49,8 +49,7 @@ import System.Posix.Process    (getProcessID)
 newtype WorkDir = MkWorkDir { path :: OsPath }
   deriving stock (Eq, Ord, Show)
   deriving newtype (Binary)
-
-instance Static (Binary WorkDir) where closureDict = static Dict
+  deriving anyclass (Static Binary)
 
 -- | Run a computation with the work directory of the given object, which no other
 -- computation can use until it ends (see 'withClaimedDir'). Throws 'WorkDirInUse' at

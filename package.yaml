@@ -1,5 +1,5 @@
 name: hyperion
-version: '0.2.0.0'
+version: '0.3.0.0'
 author: David Simmons-Duffin
 maintainer: davidsd@gmail.com
 license: MIT
@@ -40,7 +40,7 @@ library:
     - file-io
     - filepath
     - hyperion-static
-    - hyperion-static-plugin
+    - hyperion-static-plugin >= 0.2
     - lens
     - mime-mail
     - mtl
@@ -133,6 +133,7 @@ executables:
       - containers
       - hyperion
       - hyperion-static
+      - hyperion-static-plugin >= 0.2
       - text
     ghc-options : -threaded
 
