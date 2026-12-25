@@ -37,7 +37,8 @@ import Control.Distributed.Process.Node    qualified as Node
 import Control.Distributed.Static          (registerStatic, staticLabel)
 import Control.Exception                   (IOException, throwTo)
 import Control.Monad                       (forM_)
-import Control.Monad.Catch                 (Exception, bracket, catch, throwM)
+import Control.Monad.Catch                 (Exception, bracket, catch, throwM,
+                                            tryJust)
 import Control.Monad.Extra                 (whenM)
 import Control.Monad.Trans.Maybe           (MaybeT (..))
 import Data.Binary                         (Binary)
@@ -186,7 +187,7 @@ runWorker service = do
   runMaybeT (asum (replicate 5 (MaybeT connectToMaster))) >>= \case
     Just Connected -> do
       Log.text "Successfully connected to master."
-      liftIO keepOpenFilesFromPrograms
+      liftIO hideOpenFilesFromPrograms
       _ :: MonitorRef <- monitorNode (serviceNodeId service)
       receiveWait
         [ matchChan controlReceivePort $ \case
@@ -207,8 +208,8 @@ runWorker service = do
 -- worker itself is dead, and the master would not learn of the death
 -- until then. Connections opened later are not covered: call this once
 -- the worker is connected.
-keepOpenFilesFromPrograms :: IO ()
-keepOpenFilesFromPrograms = do
+hideOpenFilesFromPrograms :: IO ()
+hideOpenFilesFromPrograms = do
   descriptors <- mapMaybe readMaybe <$> listDirectory "/dev/fd"
   forM_ (filter (> stdError) descriptors) $ \descriptor ->
     setFdOption descriptor CloseOnExec True
@@ -226,9 +227,7 @@ receiveChanMaybeTimeout (Just t) = receiveChanTimeout (nominalDiffTimeToMicrosec
 receiveChanMaybeTimeout Nothing  = fmap Just . receiveChan
 
 -- | Start a new remote worker using 'WorkerLauncher' and call a
--- continuation with the 'NodeId' and 'ServiceId' of that worker. The
--- continuation is run in the process that is registered under the
--- 'ServiceId' (see 'withServiceId').
+-- continuation with the 'NodeId' and 'ServiceId' of that worker.
 --
 -- Throws ('throwM') a 'WorkerConnectionTimeout' if worker times out
 -- (timeout described in 'WorkerLauncher')
@@ -242,6 +241,16 @@ withWorker
   -> Process a
 withWorker launcher go = do
   serviceId <- newServiceId
+  withWorkerOfId launcher serviceId $ \nodeId -> go nodeId serviceId
+
+-- | 'withWorker' with the given 'ServiceId', which no worker may have had before.
+withWorkerOfId
+  :: Show j
+  => WorkerLauncher j
+  -> ServiceId
+  -> (NodeId -> Process a)
+  -> Process a
+withWorkerOfId launcher serviceId go = do
   (workerInfoSendPort, workerInfoRecievePort) <- newChan
   let myService = MkService serviceId workerInfoSendPort
   -- Start a remote worker with instructions to contact this 'Service'
@@ -266,7 +275,7 @@ withWorker launcher go = do
         Log.info "Worker finished" (serviceId, jobId)
         launcher.onServiceExit serviceId
         sendChan workerInfo.workerControlSendPort ShutDown
-      useWorker workerInfo = go workerInfo.workerNodeId serviceId
+      useWorker workerInfo = go workerInfo.workerNodeId
     bracket acquireWorker releaseWorker useWorker
 
 -- * Functions related to running remote functions
@@ -279,10 +288,10 @@ data SerializableClosureProcess a = SerializableClosureProcess
     runClosureProcess :: Process (Closure (Process (Either String a)))
     -- | Dict for seralizing the result.
   , staticSDict       :: Closure (SerializableDict (Either String a))
-    -- | If a remote computation fails, it may be added to the 'HoldMap'
-    -- to be tried again. In that case, we don't want to evaluate
-    -- 'runClosureProcess' again, so we use an 'MVar' to memoize the
-    -- result of 'runClosureProcess'.
+    -- | The result of 'runClosureProcess', once it has run. It is not run again if
+    -- this value is used again, as it is when 'Hyperion.HasWorkers.remoteEvalM' runs
+    -- a computation again after an error. ('Hyperion.Job.remoteEvalJobM' makes a new
+    -- value for each try.)
   , closureVar        :: MVar (Closure (Process (Either String a)))
   }
 
@@ -304,18 +313,25 @@ type RemoteProcessRunner =
 
 -- | Starts a new remote worker and runs a user function, which is
 -- supplied with 'RemoteProcessRunner' for running closures on that
--- worker. If a 'RemoteError' occurs, it is handled by the
--- 'onRemoteError' supplied in the 'WorkerLauncher'.
+-- worker. If a 'RemoteError' of that worker occurs, it is handled by the
+-- 'onRemoteError' supplied in the 'WorkerLauncher'. One of another
+-- worker, which the user function may use too, is not handled here.
 withRemoteRunProcess
   :: Show j
   => WorkerLauncher j
   -> (RemoteProcessRunner -> Process a)
   -> Process a
-withRemoteRunProcess launcher go =
-  goWithRemote `catch` \e -> onRemoteError launcher e (withRemoteRunProcess launcher go)
+withRemoteRunProcess launcher go = do
+  serviceId <- newServiceId
+  let ownError e@(RemoteError failed _) = if failed == serviceId then Just e else Nothing
+  -- Not 'catch': its handler runs with asynchronous exceptions masked, and so would
+  -- everything that is run again.
+  tryJust ownError (goWithRemote serviceId) >>= \case
+    Right result -> pure result
+    Left e       -> onRemoteError launcher e (withRemoteRunProcess launcher go)
   where
-    goWithRemote =
-      withWorker launcher $ \workerNodeId serviceId ->
+    goWithRemote serviceId =
+      withWorkerOfId launcher serviceId $ \workerNodeId ->
       go $ \serailizableClosureProcess -> do
       c <- getClosure serailizableClosureProcess
       a <- wait =<< async (task $ call' serailizableClosureProcess.staticSDict workerNodeId c)

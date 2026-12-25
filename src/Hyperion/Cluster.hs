@@ -12,9 +12,9 @@ module Hyperion.Cluster where
 import Control.Distributed.Process      (Process)
 import Control.Distributed.Process.Node (initRemoteTable)
 import Control.Lens                     (lens)
-import Control.Monad.Catch              (MonadCatch, bracketOnError, try)
+import Control.Monad.Catch              (bracketOnError, try)
 import Control.Monad.IO.Class           (MonadIO, liftIO)
-import Control.Monad.Reader             (MonadReader, ReaderT, asks, runReaderT)
+import Control.Monad.Reader             (ReaderT, runReaderT)
 import Data.Aeson                       (FromJSON, ToJSON)
 import Data.Binary                      (Binary)
 import Data.Constraint                  (Dict (..))
@@ -31,7 +31,6 @@ import Hyperion.Database                qualified as DB
 import Hyperion.HasWorkers              (HasWorkerLauncher (..))
 import Hyperion.LockMap                 (LockMap, newLockMap, registerLockMap)
 import Hyperion.Log                     qualified as Log
-import Hyperion.ObjectId                (getObjectId, objectIdToOsString)
 import Hyperion.OsPath                  (OsPath, (<.>), (</>))
 import Hyperion.OsString                (OsString, toText)
 import Hyperion.ProgramId               (ProgramId, newProgramId,
@@ -45,7 +44,7 @@ import Hyperion.Slurm                   (JobId (..), SbatchError,
                                          SbatchOptions (..), sbatchCommand)
 import Hyperion.Slurm                   qualified as Slurm
 import Hyperion.Slurm.Budget            (Budget, jobSize, submitWithin)
-import Hyperion.Slurm.JobId             (JobNumber, jobNumberText)
+import Hyperion.Slurm.JobId             (JobNumber)
 import Hyperion.Slurm.Scancel           (ScancelError, scancel)
 import Hyperion.Static                  (Static (..))
 import Hyperion.TokenPool               (TokenPool, newTokenPool, withToken)
@@ -54,7 +53,6 @@ import Hyperion.Util                    (emailError, retryExponential,
 import Hyperion.Worker                  (RemoteError (..), Service (..),
                                          WorkerLauncher (..),
                                          registerMasterNodeId)
-import System.Directory.OsPath          (createDirectoryIfMissing)
 
 -- * General comments
 -- $
@@ -334,7 +332,7 @@ slurmWorkerLauncher emailAddr workerCommand hyperionExec serverState holdPort sb
       -- still be in the queue, or running, and is cancelled. (If this
       -- program ends without getting here, its workers end by
       -- themselves: see 'Hyperion.Worker.runWorker'.)
-      bracketOnError (liftIO submit) (liftIO . cancelJob) (goJobId . JobId . jobNumberText)
+      bracketOnError (liftIO submit) (liftIO . cancelJob) (goJobId . JobId)
       where
         -- A failure to cancel is logged and not thrown: the error that
         -- is being handled is the one to report.
@@ -373,25 +371,3 @@ slurmWorkerLauncher emailAddr workerCommand hyperionExec serverState holdPort sb
 
     onServiceExit :: ServiceId -> Process ()
     onServiceExit = Server.onServiceExit serverState
-
-
--- | Construct a working directory for the given object, using its
--- ObjectId. Will be a subdirectory of 'programDataDir'. Created
--- automatically, and saved in the database.
-newWorkDir
-  :: ( Binary a
-     , Typeable a
-     , ToJSON a
-     , HasProgramInfo env
-     , DB.HasDB env
-     , MonadReader env m
-     , MonadIO m
-     , MonadCatch m
-     )
-  => a -> m OsPath
-newWorkDir = DB.memoizeWithMap (DB.KeyValMap "workDirectories") $ \obj -> do
-  dataDir <- asks (programDataDir . toProgramInfo)
-  objId <- getObjectId obj
-  let workDir = dataDir </> objectIdToOsString objId
-  liftIO $ createDirectoryIfMissing True workDir
-  return workDir

@@ -127,7 +127,8 @@ data LaunchRetry = MkLaunchRetry
 -- By default @srun@ ends with 1 both when Slurm refuses to start a program
 -- and when the program ends with 1. Here the variable @SLURM_EXIT_ERROR@
 -- gives Slurm's own errors another code. An MPI library that fails while the
--- program starts up is a failure of the program, not one of Slurm's.
+-- program starts up is a failure of the program, not one of Slurm's. So may be a
+-- launch that fails on only one of several nodes, and then it is not tried again.
 srunLauncher :: Program -> [OsString] -> [NominalDiffTime] -> MpiLauncher
 srunLauncher srun arguments waits = MkMpiLauncher
   { program = MkProgram
@@ -247,7 +248,7 @@ runExpecting expected = runWith expected Inherit
 runWith :: [Int] -> StdStream -> Command -> IO ExitCode
 runWith expected output c = do
   process <- makeProcess c
-  fmap fst $ loggedExpecting expected c $ do
+  fmap fst $ runAttemptsExpecting expected c $ do
     -- withCreateProcess would close the caller's handle, which the caller
     -- goes on writing to.
     bracketOnError
@@ -264,7 +265,7 @@ runWith expected output c = do
 runReadingOutput :: Command -> ByteString -> IO ByteString
 runReadingOutput c input = do
   process <- makeProcess c
-  loggedWith c $
+  runAttempts c $
     withCreateProcess process { std_in = CreatePipe, std_out = CreatePipe } $
     \maybeIn maybeOut _ handle -> case (maybeIn, maybeOut) of
       (Just hIn, Just hOut) ->
@@ -281,16 +282,16 @@ runReadingOutput c input = do
       (\e -> if ioeGetErrorType e == ResourceVanished then Just () else Nothing)
       pure
 
--- | Run the process, saying in the log what is run and how long it
--- took, and turn a failure into a 'ProgramError'. When the launcher could
+-- | Run the process to its end, saying in the log what is run and how long
+-- it took, and turn a failure into a 'ProgramError'. When the launcher could
 -- not start the program, try again as the command's 'launchRetry' says.
-loggedWith :: Command -> IO (ExitCode, a) -> IO a
-loggedWith c = fmap snd . loggedExpecting [] c
+runAttempts :: Command -> IO (ExitCode, a) -> IO a
+runAttempts c = fmap snd . runAttemptsExpecting [] c
 
 -- | 'loggedWith', where a run that ends with one of the given exit codes
 -- is not a failure (see 'runExpecting').
-loggedExpecting :: [Int] -> Command -> IO (ExitCode, a) -> IO (ExitCode, a)
-loggedExpecting expected c start = attempt (maybe [] (.waits) c.launchRetry)
+runAttemptsExpecting :: [Int] -> Command -> IO (ExitCode, a) -> IO (ExitCode, a)
+runAttemptsExpecting expected c start = attempt (maybe [] (.waits) c.launchRetry)
   where
     attempt waits = do
       Log.info "Running" (c.executable, c.arguments)
@@ -304,7 +305,8 @@ loggedExpecting expected c start = attempt (maybe [] (.waits) c.launchRetry)
             (c.executable, code, realToFrac (diffUTCTime ended began) :: Double)
           pure (ExitFailure code, a)
         (Right (ExitFailure code, _), next : later) | Just code == launchFailedCode -> do
-          Log.warn "Could not start the program, to be tried again (launcher, exit code, seconds to wait)"
+          Log.warn
+            "Could not start the program, to be tried again (launcher, exit code, seconds to wait)"
             (c.executable, code, realToFrac next :: Double)
           threadDelay (nominalDiffTimeToMicroseconds next)
           attempt later

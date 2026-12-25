@@ -1,10 +1,8 @@
 cabal-version: 1.12
 
--- This file has been generated from package.yaml by hpack version 0.39.1.
+-- This file has been generated from package.yaml by hpack version 0.39.6.
 --
 -- see: https://github.com/sol/hpack
---
--- hash: 351f262e533467863baa175129a940d1065679d28752b358a455f7014631d224
 
 name:           hyperion
 version:        0.2.0.0
@@ -51,8 +49,10 @@ library
       Hyperion.Slurm.Sacct
       Hyperion.Slurm.Sbatch
       Hyperion.Slurm.Scancel
+      Hyperion.Step
       Hyperion.TokenPool
       Hyperion.Util
+      Hyperion.WorkDir
       Hyperion.Worker
       Hyperion.WorkerCommand
       Hyperion.WorkerCpuPool
@@ -210,4 +210,5 @@ test-suite hyperion-test
     , temporary
     , text
     , time
+    , unix
   default-language: GHC2021

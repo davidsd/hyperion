@@ -29,6 +29,7 @@ import Data.Map.Strict        (Map)
 import Data.Map.Strict        qualified as Map
 import Data.Text              (Text)
 import Data.Text              qualified as T
+import Data.Time.Clock        (NominalDiffTime)
 import Hyperion.Slurm.Command (CommandFailure, runSlurmCommand)
 import Hyperion.Slurm.JobId   (JobNumber (..), jobNumberText)
 
@@ -45,8 +46,8 @@ data JobState
 -- | What the accounting says about one job.
 data JobAccount = MkJobAccount
   { state     :: JobState
-    -- | The seconds the job has run; zero for a job that has not started.
-  , elapsed   :: Integer
+    -- | How long the job has run; zero for a job that has not started.
+  , elapsed   :: NominalDiffTime
     -- | The figure Slurm bills the job by for each second it runs: that
     -- of the resources allocated to the job or, for a job that has none
     -- yet, of the resources it asked for. It is the number of CPUs
@@ -60,9 +61,8 @@ data JobAccount = MkJobAccount
 data SacctError
   = -- | @sacct@ could not be run, failed, or did not end.
     SacctFailed CommandFailure
-    -- | A line that @sacct@ printed is not a job's account: the line,
-    -- and what is wrong with it.
-  | SacctUnreadable Text String
+    -- | A line that @sacct@ printed is not a job's account.
+  | SacctUnreadable { line :: Text, problem :: String }
   deriving stock (Eq, Show)
   deriving anyclass (Exception)
 
@@ -115,7 +115,7 @@ parseJobAccounts = fmap Map.fromList . traverse lineAccount . T.lines
       -- A cancelled job's state goes on to say who cancelled it.
       skipWhile (/= '|')
       state <- maybe (fail ("unknown job state " <> T.unpack code)) pure (jobState code)
-      elapsed <- char '|' *> decimal <* char '|'
+      elapsed <- fromInteger <$> (char '|' *> decimal) <* char '|'
       partition <- Attoparsec.takeWhile (/= '|') <* char '|'
       requested <- Attoparsec.takeWhile (/= '|') <* char '|'
       allocated <- Attoparsec.takeText

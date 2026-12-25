@@ -54,8 +54,8 @@ data ScontrolError
   = -- | @scontrol@ could not be run, failed, or did not end.
     ScontrolFailed CommandFailure
     -- | A partition's description, as @scontrol@ printed it, cannot be
-    -- read: the line, and what is wrong with it.
-  | ScontrolUnreadable Text String
+    -- read.
+  | ScontrolUnreadable { line :: Text, problem :: String }
   deriving stock (Eq, Show)
   deriving anyclass (Exception)
 

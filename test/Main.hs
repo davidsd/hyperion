@@ -16,17 +16,20 @@ import Control.Distributed.Process.Internal.Types (LocalProcessId (..),
                                                    SendPort (..),
                                                    SendPortId (..))
 import Control.Distributed.Process.Node           qualified as Node
-import Control.Exception                          (ErrorCall (..), bracket_,
-                                                   finally, throwIO, try)
-import Control.Monad                              (forever)
+import Control.Exception                          (ErrorCall (..),
+                                                   MaskingState (..), bracket_,
+                                                   finally, getMaskingState,
+                                                   throwIO, try)
+import Control.Monad                              (forever, join, replicateM_,
+                                                   when)
 import Control.Monad.Catch                        qualified as Catch
-import Control.Monad.IO.Class                     (liftIO)
+import Control.Monad.IO.Class                     (MonadIO, liftIO)
 import Control.Monad.Reader                       (ReaderT, ask, runReaderT)
 import Data.Aeson                                 qualified as Aeson
 import Data.Binary                                qualified as Binary
 import Data.ByteString                            qualified as ByteString
-import Data.IORef                                 (newIORef, readIORef,
-                                                   writeIORef)
+import Data.IORef                                 (IORef, modifyIORef, newIORef,
+                                                   readIORef, writeIORef)
 import Data.List                                  (isInfixOf)
 import Data.Map.Strict                            qualified as Map
 import Data.Maybe                                 (isNothing)
@@ -35,7 +38,8 @@ import Data.Text                                  (Text)
 import Data.Text                                  qualified as T
 import Data.Time.Clock.POSIX                      (posixSecondsToUTCTime)
 import Database.SQLite.Simple                     qualified as Sql
-import Hyperion.Cluster                           (ProgramInfo (..),
+import Hyperion.Cluster                           (HasProgramInfo (..),
+                                                   ProgramInfo (..),
                                                    slurmWorkerLauncher)
 import Hyperion.Command                           (Worker (..),
                                                    hyperionWorkerCommand)
@@ -68,6 +72,7 @@ import Hyperion.Slurm.Budget                      (Admission (..), Budget,
                                                    BudgetLimit,
                                                    CoreSeconds (..),
                                                    JobSize (..), Ledger (..),
+                                                   UnknownJobs (..),
                                                    accountOnce, admission,
                                                    budgetLimit, committed,
                                                    emptyLedger, jobSize,
@@ -89,13 +94,21 @@ import Hyperion.Slurm.Sbatch                      (SbatchError (..),
                                                    sBatchOptionsParser,
                                                    sbatchCommand)
 import Hyperion.Slurm.Scancel                     (ScancelError (..), scancel)
+import Hyperion.Step                              (NextStep (..),
+                                                   StateUnchanged (..),
+                                                   Step (..), runSteps)
 import Hyperion.TokenPool                         (newTokenPool)
 import Hyperion.Util                              (shellEsc)
+import Hyperion.WorkDir                           (WorkDir (..),
+                                                   WorkDirInUse (..),
+                                                   withClaimedDir, withWorkDir)
 import Hyperion.Worker                            (Service (..), WorkerEnd (..),
                                                    WorkerLauncher (..),
                                                    emptyOnServiceExit,
                                                    emptyStoreCancelAction,
-                                                   runWorker, withWorker)
+                                                   runWorker,
+                                                   withRemoteRunProcess,
+                                                   withWorker)
 import Hyperion.WorkerCommand                     (defaultWorkerCommand,
                                                    wrapWorkerCommand)
 import Hyperion.WorkerCpuPool                     (WorkerAddr (..), newPool)
@@ -108,15 +121,24 @@ import Options.Applicative                        (ParserResult (..),
 import System.Directory                           (doesDirectoryExist,
                                                    doesFileExist,
                                                    getPermissions,
+                                                   removeDirectoryRecursive,
                                                    setOwnerExecutable,
                                                    setPermissions)
-import System.Environment                         (getEnv, setEnv)
+import System.Environment                         (getArgs, getEnv,
+                                                   getExecutablePath, setEnv)
 import System.Exit                                (ExitCode (..))
 import System.FilePath                            ((</>))
-import System.IO                                  (IOMode (..), hPutStrLn,
-                                                   readFile', withFile)
+import System.IO                                  (IOMode (..), hFlush,
+                                                   hGetLine, hPutStrLn,
+                                                   readFile', stdout, withFile)
 import System.IO.Temp                             (withSystemTempDirectory)
-import System.Process                             (readProcess)
+import System.Posix.Signals                       (sigKILL, signalProcess)
+import System.Process                             (CreateProcess (..),
+                                                   StdStream (..), getPid, proc,
+                                                   readProcess, spawnProcess,
+                                                   terminateProcess,
+                                                   waitForProcess,
+                                                   withCreateProcess)
 import System.Timeout                             (timeout)
 import Test.Tasty                                 (DependencyType (..), Timeout,
                                                    defaultMain,
@@ -124,8 +146,7 @@ import Test.Tasty                                 (DependencyType (..), Timeout,
                                                    localOption, mkTimeout,
                                                    testGroup)
 import Test.Tasty.HUnit                           (assertBool, assertFailure,
-                                                   testCase,
-                                                   (@?=))
+                                                   testCase, (@?=))
 
 -- | A worker as a master would describe it: the given service id with a
 -- port of the master for worker information, logging to the given file.
@@ -222,8 +243,35 @@ withTestDatabaseFile go = withSystemTempDirectory "hyperion-test" $ \dir -> do
     , DB.dbRetries   = 1
     }
 
+-- | What 'withWorkDir' needs of its environment.
+data WorkDirEnv = MkWorkDirEnv DB.DatabaseConfig ProgramInfo
+
+instance HasProgramInfo WorkDirEnv where
+  toProgramInfo (MkWorkDirEnv _ programInfo) = programInfo
+
+instance DB.HasDB WorkDirEnv where
+  dbConfigLens f (MkWorkDirEnv dbConfig programInfo) =
+    (`MkWorkDirEnv` programInfo) <$> f dbConfig
+
 testMap :: DB.KeyValMap String String
 testMap = DB.KeyValMap "test"
+
+-- | Counts up to the given number, noting each number from which a step starts,
+-- and stops with an error at the step from the last argument.
+countTo :: MonadIO m => Int -> IORef [Int] -> Maybe Int -> Step m Int String
+countTo end ran stopAt = MkStep $ \n ->
+  if n >= end
+    then Done ("at " <> show n)
+    else Continue $ liftIO $ do
+      modifyIORef ran (n :)
+      if Just n == stopAt then throwIO (ErrorCall "stopped") else pure (n + 1)
+
+countPersistent :: Step (ReaderT DB.DatabaseConfig IO) Int a -> ReaderT DB.DatabaseConfig IO a
+countPersistent step =
+  DB.memoizeWithMap counts (const (pure 0)) "count" >>= runSteps (DB.insert counts "count") step
+  where
+    counts :: DB.KeyValMap String Int
+    counts = DB.KeyValMap "counts"
 
 -- | Writes a row with a given time, as a program does whose clock is at that time.
 insertAt :: String -> String -> String -> ReaderT DB.DatabaseConfig IO ()
@@ -283,7 +331,7 @@ parseMaster options =
 
 -- | A job of 4 CPUs for 2 hours: 8 core-hours at its time limit.
 eightCoreHours :: JobSize
-eightCoreHours = MkJobSize { cores = 4, timeLimit = 7200 }
+eightCoreHours = MkJobSize { billedCores = 4, timeLimit = 7200 }
 
 coreHours :: Integer -> CoreSeconds
 coreHours hours = MkCoreSeconds (hours * 3600)
@@ -299,7 +347,7 @@ limitOf hours = maybe (error "not a limit") id (budgetLimit hours)
 -- | A ledger with one job out, of 8 core-hours at its time limit.
 oneJobOut :: Ledger
 oneJobOut = emptyLedger
-  { unended = Map.singleton (MkJobNumber "1") MkJobSize { cores = 4, timeLimit = 7200 } }
+  { unended = Map.singleton (MkJobNumber "1") MkJobSize { billedCores = 4, timeLimit = 7200 } }
 
 -- | Partitions as @scontrol show partition --oneliner@ prints them
 -- (shortened): three with billing weights, as on Expanse, and one without.
@@ -355,6 +403,19 @@ threadLauncher worker = WorkerLauncher
   , onServiceExit      = emptyOnServiceExit
   }
 
+-- | Launches any number of workers in threads. The action that cancels the last one is
+-- put in the first variable. An error counts in the second one, and the use of the
+-- worker is then run again.
+retryingLauncher :: IORef (IO ()) -> IORef Int -> WorkerLauncher ()
+retryingLauncher cancelLast numErrors = (threadLauncher undefinedWorker)
+  { withLaunchedWorker = \toLogPath service go -> do
+      worker <- liftIO newEmptyMVar
+      withLaunchedWorker (threadLauncher worker) toLogPath service go
+  , onRemoteError      = \_ again -> liftIO (modifyIORef numErrors (+ 1)) >> again
+  , storeCancelAction  = \_ _ cancelWorker -> liftIO (writeIORef cancelLast cancelWorker)
+  }
+  where undefinedWorker = error "each worker has a variable of its own"
+
 -- | Runs a master on a node of its own. Once the master has its worker,
 -- it uses the worker as the first action says, and the second action is
 -- run with the transport of the master's node and the worker's thread.
@@ -378,9 +439,20 @@ withMasterAndWorker useWorker go =
 aHangFails :: Timeout
 aHangFails = mkTimeout (30 * 1000 * 1000)
 
--- Sequential: several tests change PATH, which all tests share.
+-- | The tests. With the arguments @claim@ and a directory, this program claims the
+-- directory, says so and waits to be killed: it is the other program in the tests of
+-- 'withClaimedDir'.
 main :: IO ()
-main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllFinish
+main = getArgs >>= \case
+  ["claim", dir] -> withClaimedDir "the other program" (fromString dir) $ do
+    putStrLn "claimed"
+    hFlush stdout
+    forever (threadDelay 1000000)
+  _ -> runTests
+
+-- Sequential: several tests change PATH, which all tests share.
+runTests :: IO ()
+runTests = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllFinish
   [ testGroup "hyperionWorkerCommand parses back into the same worker"
     [ testCase "log file in a job's log directory" $ do
         let worker = exampleWorker (ServiceId "gd")
@@ -431,7 +503,7 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
         case execParserPure defaultPrefs (info sBatchOptionsParser mempty)
                ["--exclude", "exp-10-34", "--nodes", "2", "--ntasks-per-node", "3", "--time", "00:01:30"] of
           Success opts -> (opts.exclude, jobSize opts)
-            @?= (Just "exp-10-34", MkJobSize { cores = 6, timeLimit = 90 })
+            @?= (Just "exp-10-34", MkJobSize { billedCores = 6, timeLimit = 90 })
           _ -> assertFailure "the options did not parse"
     , testCase "reports an sbatch that cannot be started as SbatchError" $
         withTestDir $ \dir -> withPath dir $ do
@@ -462,6 +534,94 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
           (,) <$> DB.lookup testMap "k" <*> DB.lookupAll testMap
         one @?= Just "second"
         every @?= [("k", "second")]
+    ]
+  , testGroup "a computation in steps"
+    [ testCase "goes on from the last state that was saved" $ do
+        ran <- newIORef []
+        (stopped, result) <- withTestDatabase $ do
+          stopped <- Catch.try $ countPersistent (countTo 5 ran (Just 3))
+          result <- countPersistent (countTo 5 ran Nothing)
+          pure (stopped, result)
+        stopped @?= Left (ErrorCall "stopped")
+        result @?= "at 5"
+        states <- readIORef ran
+        -- The step from 3 was stopped, so it is the one that runs again.
+        reverse states @?= [0, 1, 2, 3, 3, 4]
+    , testCase "that is done computes nothing more, and goes on if it is to go further" $ do
+        ran <- newIORef []
+        results <- withTestDatabase $
+          mapM (\end -> countPersistent (countTo end ran Nothing)) [2, 2, 3]
+        results @?= ["at 2", "at 2", "at 3"]
+        states <- readIORef ran
+        reverse states @?= [0, 1, 2]
+    , testCase "ends with an error if a step changes nothing" $ do
+        result <- try $ runSteps (const (pure ())) (MkStep (Continue . pure)) (0 :: Int)
+        result @?= (Left MkStateUnchanged :: Either StateUnchanged ())
+    ]
+  , testGroup "a claimed directory"
+    [ testCase "cannot be claimed twice in one program, and can be when the claim ends" $
+        withTestDir $ \dir -> do
+          let claim = withClaimedDir "we" (fromString dir)
+          claim (try (claim (pure ()))) >>=
+            (@?= Left (MkWorkDirInUse (fromString dir) "we (this program)"))
+          claim (pure ())
+    , testCase "can be claimed after an action that throws an error" $
+        withTestDir $ \dir -> do
+          let claim = withClaimedDir "we" (fromString dir)
+          stopped <- try (claim (throwIO (ErrorCall "stopped")))
+          stopped @?= (Left (ErrorCall "stopped") :: Either ErrorCall ())
+          claim (pure ())
+    , testCase "cannot be claimed by another program, and can be once that is killed" $
+        withTestDir $ \dir -> do
+          self <- getExecutablePath
+          let claim = withClaimedDir "we" (fromString dir) (pure ())
+          let claiming = (proc self ["claim", dir]) { std_out = CreatePipe }
+          withCreateProcess claiming $ \_ out _ other -> do
+            line <- maybe (assertFailure "no output") hGetLine out
+            line @?= "claimed"
+            result <- try claim
+            result @?= Left (MkWorkDirInUse (fromString dir) "the other program")
+            Just pid <- getPid other
+            signalProcess sigKILL pid
+            _ <- waitForProcess other
+            claim
+    , testCase "is the same for the same object, and is made again if it was deleted" $
+        withTestDir $ \dir -> withTestDatabase $ do
+          dbConfig <- ask
+          let env = MkWorkDirEnv dbConfig ProgramInfo
+                { programId       = ProgramId "test"
+                , programDatabase = fromString (dir </> "unused.sqlite")
+                , programLogDir   = fromString (dir </> "logs")
+                , programDataDir  = fromString (dir </> "data")
+                }
+              getWorkDir object = flip runReaderT env $
+                withWorkDir (object :: String) $ \workDir -> do
+                  exists <- liftIO $ doesDirectoryExist (toString workDir.path)
+                  pure (workDir, exists)
+          liftIO $ do
+            first <- getWorkDir "a"
+            other <- getWorkDir "b"
+            removeDirectoryRecursive (dir </> "data")
+            again <- getWorkDir "a"
+            again @?= first
+            snd again @?= True
+            assertBool "two objects have one directory" (fst first /= fst other)
+    , testCase "is not kept by a program that was started meanwhile" $
+        withTestDir $ \dir -> do
+          self <- getExecutablePath
+          let claim = withClaimedDir "we" (fromString dir)
+          sleeper <- claim (spawnProcess "sleep" ["60"])
+          -- Another program, since this one would not notice.
+          flip finally (terminateProcess sleeper >> waitForProcess sleeper) $
+            withCreateProcess (proc self ["claim", dir]) { std_out = CreatePipe } $ \_ out _ _ -> do
+              line <- maybe (assertFailure "no output") hGetLine out
+              line @?= "claimed"
+    , testCase "can be claimed again at once while another thread starts programs" $
+        withTestDir $ \dir -> do
+          let claim = withClaimedDir "we" (fromString dir) (pure ())
+          -- 'claim' throws an error if it is refused.
+          withAsync (forever (readProcess "true" [] "")) $ \_ ->
+            replicateM_ 1000 claim
     ]
   , testGroup "the database"
     [ testCase "is written to once another connection has given up its lock" $ do
@@ -503,7 +663,7 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
           path <- getEnv "PATH"
           outcome <- try (withPath (dir <> ":" <> path) (scancel (MkJobNumber "41")))
           case outcome of
-            Left (MkScancelError (MkJobNumber "41") (ExitedWith 1 _ _)) -> pure ()
+            Left (MkScancelError (MkJobNumber "41") (ExitedWith { exitCode = 1 })) -> pure ()
             _ -> assertFailure ("expected a ScancelError, got " <> show outcome)
     ]
   , testGroup "a Slurm command"
@@ -606,7 +766,8 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
           unknownWhenEnded <- accountOnce budget
           ended <- readLedger budget
           ended @?= emptyLedger { used = coreHours 4 }
-          (job, unknownWhileRunning, unknownWhenEnded) @?= (MkJobNumber "7", Set.empty, Set.empty)
+          job @?= MkJobNumber "7"
+          [unknownWhileRunning, unknownWhenEnded] @?= replicate 2 (MkUnknownJobs Set.empty)
     , testCase "a job is counted in units of what its partition bills for a CPU" $
         withTestDir $ \dir -> withFakeSacct dir $ do
           weights <- either (assertFailure . show) pure (parseBillingPerCpu expansePartitions)
@@ -614,18 +775,18 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
           _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
           -- 4 CPUs with the memory of 6: billed like 6 CPUs.
           sacctSays dir ["7|RUNNING|60|shared|billing=21600,cpu=4,mem=12G,node=1|billing=21600,cpu=4,mem=12G,node=1"]
-          _ :: Set.Set JobNumber <- accountOnce budget
+          _ :: UnknownJobs <- accountOnce budget
           running <- readLedger budget
           (committed running, running.used) @?= (coreHours 12, 0)
           -- Twenty minutes of it.
           sacctSays dir ["7|COMPLETED|1200|shared|billing=21600,cpu=4,mem=12G,node=1|billing=21600,cpu=4,mem=12G,node=1"]
-          _ :: Set.Set JobNumber <- accountOnce budget
+          _ :: UnknownJobs <- accountOnce budget
           ended <- readLedger budget
           ended @?= emptyLedger { used = coreHours 2 }
     , testCase "a budget is not started when the partitions' weights cannot be read" $
         withTestDir $ \dir -> withFakeSacct dir $ do
           scontrolSays dir ["PartitionName=shared TRESBillingWeights=cpu=many"]
-          outcome <- try (withBudgetEvery 50000 (limitOf 10) (\_ -> assertFailure "it was started"))
+          outcome <- try (withBudgetEvery 0.05 (limitOf 10) (\_ -> assertFailure "it was started"))
           case outcome :: Either ScontrolError () of
             Left (ScontrolUnreadable _ _) -> pure ()
             _ -> assertFailure ("expected unreadable weights, got " <> show outcome)
@@ -635,7 +796,7 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
           _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
           -- Half an hour on the 8 CPUs that Slurm gave it for the 4 it asked for.
           sacctSays dir ["7|COMPLETED|1800|main|billing=4,cpu=4,node=1|billing=8,cpu=8,node=1"]
-          _ :: Set.Set JobNumber <- accountOnce budget
+          _ :: UnknownJobs <- accountOnce budget
           ledger <- readLedger budget
           ledger @?= emptyLedger { used = coreHours 4 }
     , testCase "an accounting that fails, whatever it prints, changes no count" $
@@ -648,26 +809,29 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
           outcome <- try (accountOnce budget)
           after <- readLedger budget
           case outcome of
-            Left (SacctFailed (ExitedWith 1 _ _)) -> after @?= before
+            Left (SacctFailed (ExitedWith { exitCode = 1 })) -> after @?= before
             _ -> assertFailure ("expected a failed sacct, got " <> show outcome)
     , testCase "a budget of 0 refuses every job, and needs no accounting" $
         withTestDir $ \dir -> withFakeSacct dir $ do
           sacctExits dir 1
-          outcome <- withBudgetEvery 50000 (limitOf 0) $ \budget ->
+          outcome <- withBudgetEvery 0.05 (limitOf 0) $ \budget ->
             try (submitWithin budget eightCoreHours (assertFailure "the job was submitted"))
           case outcome of
-            Left (MkBudgetExhausted { limit = 0, usedSoFar = 0, jobAtTimeLimit = 8 }) -> pure ()
+            Left (MkBudgetExhausted
+              { limitInCoreHours = 0, usedInCoreHours = 0
+              , jobCostInCoreHours = 8 }) ->
+              pure ()
             _ -> assertFailure ("expected BudgetExhausted, got " <> show outcome)
     , testCase "a budget is not started on an accounting that cannot be asked" $
         withTestDir $ \dir -> withFakeSacct dir $ do
           sacctExits dir 1
-          outcome <- try (withBudgetEvery 50000 (limitOf 10) (\_ -> assertFailure "it was started"))
+          outcome <- try (withBudgetEvery 0.05 (limitOf 10) (\_ -> assertFailure "it was started"))
           case outcome :: Either SacctError () of
-            Left (SacctFailed (ExitedWith 1 _ _)) -> pure ()
+            Left (SacctFailed (ExitedWith { exitCode = 1 })) -> pure ()
             _ -> assertFailure ("expected a failed sacct, got " <> show outcome)
     , testCase "the accounting is asked again and again, also after it has failed" $
         withTestDir $ \dir -> withFakeSacct dir $
-          withBudgetEvery 50000 (limitOf 10) $ \budget -> do
+          withBudgetEvery 0.05 (limitOf 10) $ \budget -> do
             _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
             secondSubmitted <- newIORef False
             let submitSecond = writeIORef secondSubmitted True >> pure (MkJobNumber "8")
@@ -686,7 +850,7 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
           budget <- budgetOf 20
           _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
           sacctSays dir ["7|CANCELLED by 1005|0|main|billing=4,cpu=4,node=1|"]
-          _ :: Set.Set JobNumber <- accountOnce budget
+          _ :: UnknownJobs <- accountOnce budget
           ledger <- readLedger budget
           ledger @?= emptyLedger
     , testCase "the jobs out are asked about in one call, and one that is unknown stays at its time limit" $
@@ -696,7 +860,7 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
           _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "8"))
           sacctSays dir ["8|COMPLETED|900|main|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1"]
           unknown <- accountOnce budget
-          unknown @?= Set.singleton (MkJobNumber "7")
+          unknown @?= MkUnknownJobs (Set.singleton (MkJobNumber "7"))
           ledger <- readLedger budget
           (committed ledger, ledger.used) @?= (coreHours 9, coreHours 1)
           calls <- lines <$> readFile' (dir </> "sacct-calls")
@@ -706,12 +870,15 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
         withTestDir $ \dir -> withPath dir $ do
           budget <- budgetOf 20
           unknown <- accountOnce budget
-          unknown @?= Set.empty
+          unknown @?= MkUnknownJobs Set.empty
     , testCase "a job that does not fit is refused, and not submitted, when no job is out" $ do
         budget <- budgetOf 6
         outcome <- try (submitWithin budget eightCoreHours (assertFailure "the job was submitted"))
         case outcome of
-          Left (MkBudgetExhausted { limit = 6, usedSoFar = 0, jobAtTimeLimit = 8 }) -> pure ()
+          Left (MkBudgetExhausted
+            { limitInCoreHours = 6, usedInCoreHours = 0
+            , jobCostInCoreHours = 8 }) ->
+            pure ()
           _ -> assertFailure ("expected BudgetExhausted, got " <> show outcome)
     , testCase "a job that does not fit waits for a job that is out, and is submitted when there is room" $
         withTestDir $ \dir -> withFakeSacct dir $ do
@@ -724,7 +891,7 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
             submittedWhileFirstOut <- readIORef secondSubmitted
             -- The first job ends after half an hour: 2 core-hours.
             sacctSays dir ["7|COMPLETED|1800|main|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1"]
-            _ :: Set.Set JobNumber <- accountOnce budget
+            _ :: UnknownJobs <- accountOnce budget
             job <- wait second
             (submittedWhileFirstOut, job) @?= (False, MkJobNumber "8")
           ledger <- readLedger budget
@@ -738,10 +905,13 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
             pause
             -- The first job ran to its time limit.
             sacctSays dir ["7|TIMEOUT|7200|main|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1"]
-            _ :: Set.Set JobNumber <- accountOnce budget
+            _ :: UnknownJobs <- accountOnce budget
             outcome <- wait second
             case outcome of
-              Left (MkBudgetExhausted { limit = 10, usedSoFar = 8, jobAtTimeLimit = 8 }) -> pure ()
+              Left (MkBudgetExhausted
+                { limitInCoreHours = 10, usedInCoreHours = 8
+                , jobCostInCoreHours = 8 }) ->
+                pure ()
               _ -> assertFailure ("expected BudgetExhausted, got " <> show outcome)
     , testCase "a submission that fails gives its room back" $ do
         budget <- budgetOf 20
@@ -758,10 +928,12 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
           sbatchArgs <- lines <$> readFile' (dir </> "args")
           cancelled <- cancelledIn dir
           ledger <- readLedger budget
-          (job, take 2 sbatchArgs, cancelled) @?= (JobId "42", ["--job-name", "group:run-prog-svc"], Nothing)
+          (job, take 2 sbatchArgs, cancelled)
+            @?= (JobId (MkJobNumber "42"), ["--job-name", "group:run-prog-svc"], Nothing)
           -- The default options: 1 CPU for 24 hours.
           ledger @?= emptyLedger
-            { unended = Map.singleton (MkJobNumber "42") MkJobSize { cores = 1, timeLimit = 86400 } }
+            { unended = Map.singleton (MkJobNumber "42")
+                MkJobSize { billedCores = 1, timeLimit = 86400 } }
     , testCase "without a name in the options, names the job by the program and the service" $
         withTestDir $ \dir -> withFakeSbatch dir $ do
           budget <- budgetOf 100
@@ -793,7 +965,9 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
           outcome <- tryLaunchWorker launcher (\_ -> pure ())
           wasSubmitted <- doesFileExist (dir </> "args")
           case outcome of
-            Left (MkBudgetExhausted { limit = 12, jobAtTimeLimit = 24 }) -> wasSubmitted @?= False
+            Left (MkBudgetExhausted
+              { limitInCoreHours = 12
+              , jobCostInCoreHours = 24 }) -> wasSubmitted @?= False
             _ -> assertFailure ("expected BudgetExhausted, got " <> show outcome)
     ]
   , dependentTestGroup "a worker" AllFinish
@@ -830,6 +1004,31 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
             splitAtArrow ws = case break (== "->") ws of
               (before, rest) -> (last ("" : before), rest)
           inherited @?= []
+    , testCase "that is lost is replaced, and its use run again as it was the first time" $ do
+        cancelLast <- newIORef (pure ())
+        numErrors <- newIORef 0
+        maskingStates <- newIORef []
+        runProcessLocal defaultHostNameStrategy $
+          withRemoteRunProcess (retryingLauncher cancelLast numErrors) $ \_ -> liftIO $ do
+            state <- getMaskingState
+            modifyIORef maskingStates (state :)
+            isFirst <- (== 0) <$> readIORef numErrors
+            when isFirst $ join (readIORef cancelLast)
+        errors <- readIORef numErrors
+        states <- readIORef maskingStates
+        (errors, states) @?= (1, [Unmasked, Unmasked])
+    , testCase "is not blamed for the loss of another one" $ do
+        cancelOuter <- newIORef (pure ())
+        cancelInner <- newIORef (pure ())
+        outerErrors <- newIORef 0
+        innerErrors <- newIORef 0
+        runProcessLocal defaultHostNameStrategy $
+          withRemoteRunProcess (retryingLauncher cancelOuter outerErrors) $ \_ ->
+            withRemoteRunProcess (retryingLauncher cancelInner innerErrors) $ \_ -> liftIO $ do
+              isFirst <- (== 0) <$> readIORef outerErrors
+              when isFirst $ join (readIORef cancelOuter)
+        errors <- (,) <$> readIORef outerErrors <*> readIORef innerErrors
+        errors @?= (1, 0)
     , testCase "has a limited time to connect when it is started inside a job" $ do
         onNode <- workerLauncherWithRunCmd id "/nowhere" (\_ -> pure ())
         onNode.connectionTimeout @?= Just timeForJobWorkerToConnect

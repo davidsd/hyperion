@@ -31,7 +31,7 @@ import Hyperion.Config             (HyperionStaticConfig (..),
                                     defaultHyperionStaticConfig)
 import Hyperion.Database           qualified as DB
 import Hyperion.HasWorkers         (HasWorkerLauncher (..), remoteEval,
-                                    remoteEvalM)
+                                    withRemoteRun)
 import Hyperion.Log                qualified as Log
 import Hyperion.OsPath             (OsPath, OsString, dropExtension, (<.>),
                                     (</>))
@@ -44,7 +44,8 @@ import Hyperion.Slurm              qualified as Slurm
 import Hyperion.Static             (Closure, Static (..), cAp, cPure)
 import Hyperion.Util               (myExecutable, retryRepeated,
                                     runCmdLocalAsync, runCmdLocalLog)
-import Hyperion.Worker             (Service (..), WorkerConnectionTimeout,
+import Hyperion.Worker             (RemoteProcessRunner, Service (..),
+                                    WorkerConnectionTimeout,
                                     WorkerLauncher (..), emptyOnServiceExit,
                                     emptyStoreCancelAction,
                                     getWorkerStaticConfig,
@@ -396,15 +397,44 @@ withLauncherMap cfg addrs' go = evalContT $ do
   Log.info "Started worker launchers at" (Map.keys launcherMap)
   lift $ go launcherMap
 
+-- | A Slurm job that has started, and computes what it is given by 'evalInJob'.
+newtype RunningJob = MkRunningJob RemoteProcessRunner
+
+-- | Submits a job, waits until it has started, and runs the action with it. The job
+-- ends when the action does.
+--
+-- If a computation in the job fails, or the job is lost, the action stops there and
+-- the job is given up, with whatever else it was to compute. As for any
+-- 'Hyperion.Worker.RemoteError', the program then waits until someone asks for a
+-- retry, and runs the action again from its beginning, with a new job. So the action
+-- has to find out itself what was already computed.
+--
+-- The action may use other jobs too. But the job keeps its place under the limit on
+-- jobs in the queue, and its share of the budget, until the action ends: if there is
+-- no room for the other job beside it, the program waits forever.
+withJob :: (RunningJob -> Cluster a) -> Cluster a
+withJob go = withRemoteRun $ \runInJob -> go (MkRunningJob runInJob)
+
+-- | Runs a computation in the job, and waits for its result. One at a time: each
+-- computation uses all CPUs of the job. Each starts its own helper worker on every
+-- other node of the job, which takes time if there are many small computations.
+evalInJob
+  :: (Static (Binary b), Typeable b)
+  => RunningJob
+  -> Closure (Job b)
+  -> Cluster b
+evalInJob (MkRunningJob runInJob) computation = do
+  programInfo <- asks clusterProgramInfo
+  lift $ runInJob =<< mkSerializableClosureProcess closureDict
+    (pure (static runJobSlurm `cAp` cPure programInfo `cAp` computation))
+
+-- | Runs one computation in a job of its own. The closure is made once the job has
+-- started, and made again for another job after an error.
 remoteEvalJobM
   :: (Static (Binary b), Typeable b)
   => Cluster (Closure (Job b))
   -> Cluster b
-remoteEvalJobM mc = do
-  programInfo  <- asks clusterProgramInfo
-  remoteEvalM $ do
-    c <- mc
-    pure $ static runJobSlurm `cAp` cPure programInfo `cAp` c
+remoteEvalJobM getComputation = withJob $ \job -> getComputation >>= evalInJob job
 
 remoteEvalJob
   :: (Static (Binary b), Typeable b)

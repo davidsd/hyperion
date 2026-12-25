@@ -21,7 +21,7 @@ import Hyperion.OsPath           ((<.>))
 import Hyperion.Remote           (runProcessLocalWithRT)
 import Hyperion.Server           (newServerState, withHyperionServer)
 import Hyperion.Slurm.Budget     (BudgetLimit, budgetLimit, inCoreHours,
-                                  limitAmount, noBudget, withBudget)
+                                  limitAmount, withBudget, zeroBudget)
 import Hyperion.Util             (logMemoryUsage)
 import Hyperion.Worker           (WorkerEnd (..), initWorkerRemoteTable,
                                   runWorker, serviceNodeId)
@@ -67,7 +67,7 @@ hyperionOpts programOpts = subparser $ mconcat
   ]
   where
     limit = option (eitherReader readLimit) $
-      long "core-hours" <> metavar "NUMBER" <> value noBudget
+      long "core-hours" <> metavar "NUMBER" <> value zeroBudget
       <> help "The budget for the Slurm jobs this program submits, in core-hours. The \
               \default is 0: the program can submit no job. A job that has not ended \
               \counts at its time limit, so \

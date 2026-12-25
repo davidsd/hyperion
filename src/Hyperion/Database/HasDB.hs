@@ -94,9 +94,7 @@ withConnection go = do
 
 -- | Tries 'withConnection' until succeeds. Failure means that 'Sql.SQLError' is
 -- thrown during execution of the function. Otherwise execution is deemed successful.
--- The number of attempts is determined by DatabaseConfig in the environment.
--- If last attempt is a failure, the last exception propagates
--- outside of 'withConnectionRetry'. Uses 'retryRepeated' internally.
+-- It never gives up: it waits longer after each failure ('retryExponential').
 withConnectionRetry
   :: forall m env a . (MonadIO m, MonadReader env m, HasDB env, MonadCatch m)
   => (Sql.Connection -> IO a)

@@ -90,10 +90,11 @@ of the Haskell code.
   for a number of processes. `Processes` says how many it starts: one
   on every task (`OnePerTask`), a number on each node (`PerNode`), or
   one in all (`Single`). A site whose
-  launcher sometimes fails gives it `retryWaits`: a program started by
-  it that ends in failure is run again after each wait in turn. This
-  does not tell a launcher that failed from a program that failed, so
-  such a program must be safe to run again.
+  launcher sometimes fails to start the program gives it a
+  `launchRetry`, which says how such a failure is told from one of the
+  program, and how long to wait before each new try. A program that
+  was started and failed is not run again. `srunLauncher` has one for
+  Slurm's `srun`.
 - `command` and `mpiCommand` make a `Command` from a program and its
   arguments, `mpiCommand` also from the number of processes. `run`, `runWritingTo` and `runReadingOutput` run one to its
   end, write to the log what is run and how long it took, and throw a

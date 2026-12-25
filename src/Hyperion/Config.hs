@@ -22,7 +22,7 @@ data HyperionConfig = HyperionConfig
     defaultSbatchOptions :: Slurm.SbatchOptions
   , -- | Maximum number of jobs to submit at a time
     maxSlurmJobs         :: Maybe Int
-    -- | Base directory for working dirs produced by 'newWorkDir'
+    -- | Base directory for working dirs produced by 'withWorkDir'
   , dataDir              :: OsPath
     -- | Base directory for all the log files
   , logDir               :: OsPath

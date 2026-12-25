@@ -47,7 +47,7 @@ module Hyperion.Slurm.Budget
   ( -- * The limit
     BudgetLimit
   , budgetLimit
-  , noBudget
+  , zeroBudget
   , limitAmount
     -- * The budget
   , Budget
@@ -68,6 +68,7 @@ module Hyperion.Slurm.Budget
   , admission
   , newBudget
   , accountOnce
+  , UnknownJobs (..)
   , withBudgetEvery
   ) where
 
@@ -84,6 +85,7 @@ import Data.Map.Strict               (Map)
 import Data.Map.Strict               qualified as Map
 import Data.Set                      (Set)
 import Data.Set                      qualified as Set
+import Data.Time.Clock               (NominalDiffTime)
 import Hyperion.Log                  qualified as Log
 import Hyperion.Slurm.BillingWeights (BillingPerCpu, billingPerCpuIn,
                                       readBillingPerCpu, unweighted)
@@ -92,6 +94,7 @@ import Hyperion.Slurm.Sacct          (JobAccount (..), JobState (..),
                                       SacctError, checkSacctAnswers,
                                       getJobAccounts)
 import Hyperion.Slurm.Sbatch         (SbatchOptions (..))
+import Hyperion.Util                 (nominalDiffTimeToMicroseconds)
 
 -- | An amount of what a budget counts: what Slurm bills for one CPU,
 -- for one second.
@@ -117,8 +120,8 @@ budgetLimit hours
 
 -- | The limit of a program that is given none: zero, so that it cannot
 -- submit a job.
-noBudget :: BudgetLimit
-noBudget = MkBudgetLimit 0
+zeroBudget :: BudgetLimit
+zeroBudget = MkBudgetLimit 0
 
 -- | The amount that a limit allows.
 limitAmount :: BudgetLimit -> CoreSeconds
@@ -129,9 +132,8 @@ data JobSize = MkJobSize
   { -- | The CPUs that Slurm bills the job like: its billing figure in
     -- units of what its partition bills for one CPU. Until the
     -- accounting has given the figure, the CPUs the job asks for.
-    cores     :: Rational
-    -- | In seconds
-  , timeLimit :: Integer
+    billedCores :: Rational
+  , timeLimit   :: NominalDiffTime
   } deriving stock (Eq, Show)
 
 -- | The size of a job with the given options, before Slurm has it: the
@@ -139,18 +141,18 @@ data JobSize = MkJobSize
 -- limit.
 jobSize :: SbatchOptions -> JobSize
 jobSize opts = MkJobSize
-  { cores     = toRational (opts.nodes * opts.nTasksPerNode)
-  , timeLimit = ceiling opts.time
+  { billedCores = toRational (opts.nodes * opts.nTasksPerNode)
+  , timeLimit   = opts.time
   }
 
 -- | What a job costs if it runs to its time limit.
 costAtTimeLimit :: JobSize -> CoreSeconds
-costAtTimeLimit job = costOfCores job.cores job.timeLimit
+costAtTimeLimit job = costOfCores job.billedCores job.timeLimit
 
 -- | The cost of the given number of cores for the given time, to the
 -- whole core-second above.
-costOfCores :: Rational -> Integer -> CoreSeconds
-costOfCores cores seconds = MkCoreSeconds (ceiling (cores * fromInteger seconds))
+costOfCores :: Rational -> NominalDiffTime -> CoreSeconds
+costOfCores cores time = MkCoreSeconds (ceiling (cores * toRational time))
 
 -- | The jobs of a program so far.
 data Ledger = MkLedger
@@ -201,13 +203,13 @@ readLedger :: Budget -> IO Ledger
 readLedger budget = readTVarIO budget.ledger
 
 -- | A job does not fit in the budget, and no job is out that could
--- still use less than its time limit. All in core-hours.
+-- still use less than its time limit.
 data BudgetExhausted = MkBudgetExhausted
-  { limit          :: Double
+  { limitInCoreHours   :: Double
     -- | The cost of the jobs that have ended
-  , usedSoFar      :: Double
+  , usedInCoreHours    :: Double
     -- | The cost of the refused job at its time limit
-  , jobAtTimeLimit :: Double
+  , jobCostInCoreHours :: Double
   } deriving stock (Show)
     deriving anyclass (Exception)
 
@@ -225,16 +227,16 @@ newBudget limit billingPerCpu = do
 -- run, if the accounting or the partitions' billing weights cannot be
 -- asked for.
 withBudget :: BudgetLimit -> (Budget -> IO a) -> IO a
-withBudget = withBudgetEvery (secondsBetweenAccounts * 1000 * 1000)
+withBudget = withBudgetEvery timeBetweenAccounts
 
 -- | A job that has ended frees the room it did not use within this
 -- time. One call of @sacct@ for all jobs in this time is a light load on
 -- the cluster's accounting.
-secondsBetweenAccounts :: Int
-secondsBetweenAccounts = 30
+timeBetweenAccounts :: NominalDiffTime
+timeBetweenAccounts = 30
 
--- | 'withBudget' with the given interval, in microseconds.
-withBudgetEvery :: Int -> BudgetLimit -> (Budget -> IO a) -> IO a
+-- | 'withBudget' with the given interval between the questions to the accounting.
+withBudgetEvery :: NominalDiffTime -> BudgetLimit -> (Budget -> IO a) -> IO a
 withBudgetEvery interval limit body = do
   -- Without the accounting no job would ever count as ended, and after
   -- the first jobs every launch would wait for ever. A program that
@@ -258,34 +260,38 @@ withBudgetEvery interval limit body = do
       Log.info "Jobs that have not ended, and the core-hours they use at most"
         (Map.keys ledger.unended, inCoreHours (committed ledger - ledger.used))
 
-accountRepeatedly :: Int -> Budget -> IO a
-accountRepeatedly interval budget = go Set.empty
+accountRepeatedly :: NominalDiffTime -> Budget -> IO a
+accountRepeatedly interval budget = go (MkUnknownJobs Set.empty)
   where
     -- The accounting lags a submission by a few seconds, so a job is
     -- reported only when it is unknown twice in a row.
-    go unknownBefore = do
-      threadDelay interval
+    go (MkUnknownJobs unknownBefore) = do
+      threadDelay (nominalDiffTimeToMicroseconds interval)
       unknownNow <- try (accountOnce budget) >>= \case
-        Right unknown -> do
+        Right (MkUnknownJobs unknown) -> do
           let unknownTwice = Set.intersection unknownBefore unknown
           unless (Set.null unknownTwice) $
             Log.warn "Slurm's accounting does not know these jobs, which count at their time limits"
               (Set.toList unknownTwice)
-          pure unknown
+          pure (MkUnknownJobs unknown)
         Left (e :: SacctError) -> do
           Log.warn "Could not read the jobs' accounts; they count at their time limits" e
-          pure unknownBefore
+          pure (MkUnknownJobs unknownBefore)
       go unknownNow
+
+-- | The jobs of a budget that Slurm's accounting does not know, or not yet.
+newtype UnknownJobs = MkUnknownJobs (Set JobNumber)
+  deriving stock (Eq, Show)
 
 -- | Asks Slurm's accounting once about the jobs that have not ended. A
 -- job that has ended is counted at what it used; another is counted at
--- its time limit with the billing figure the accounting gives. Returns
--- the jobs that the accounting does not know. Throws 'SacctError'.
-accountOnce :: Budget -> IO (Set JobNumber)
+-- its time limit with the billing figure the accounting gives. Throws
+-- 'SacctError'.
+accountOnce :: Budget -> IO UnknownJobs
 accountOnce budget = do
   asked <- Map.keys . (.unended) <$> readLedger budget
   case NonEmpty.nonEmpty asked of
-    Nothing -> pure Set.empty
+    Nothing -> pure (MkUnknownJobs Set.empty)
     Just jobs -> do
       accounts <- getJobAccounts jobs
       (before, after) <- atomically $ do
@@ -307,19 +313,19 @@ accountOnce budget = do
         Log.warn "Slurm bills jobs for more than they asked for, and the jobs so far can cost \
                  \more than the budget (core-hours they can cost, and the budget)"
           (inCoreHours (committed after), limitHours)
-      pure (Set.fromList asked `Set.difference` Map.keysSet accounts)
+      pure (MkUnknownJobs (Set.fromList asked `Set.difference` Map.keysSet accounts))
   where
     limitHours = inCoreHours (limitAmount budget.limit)
 
 -- | The CPUs that Slurm bills a job like: its billing figure in units
 -- of what its partition bills for one CPU.
-billedCores :: BillingPerCpu -> JobAccount -> Rational
-billedCores billingPerCpu account =
+coresBilledFor :: BillingPerCpu -> JobAccount -> Rational
+coresBilledFor billingPerCpu account =
   fromInteger account.billing / billingPerCpuIn billingPerCpu account.partition
 
 -- | What a job that has ended cost.
 costOf :: BillingPerCpu -> JobAccount -> CoreSeconds
-costOf billingPerCpu account = costOfCores (billedCores billingPerCpu account) account.elapsed
+costOf billingPerCpu account = costOfCores (coresBilledFor billingPerCpu account) account.elapsed
 
 -- | The ledger after the accounting's word on one of its unended jobs.
 -- A job that is not among them is left alone.
@@ -329,7 +335,7 @@ recordAccount billingPerCpu job account ledger =
     (Nothing, _) -> ledger
     (Just unended, NotEnded) ->
       let billed = MkJobSize
-            { cores = billedCores billingPerCpu account, timeLimit = unended.timeLimit }
+            { billedCores = coresBilledFor billingPerCpu account, timeLimit = unended.timeLimit }
       in ledger { unended = Map.insert job billed ledger.unended }
     (Just _, Ended _) -> ledger
       { used    = ledger.used + costOf billingPerCpu account
@@ -367,9 +373,9 @@ submitWithin budget size submit = mask $ \restore -> do
       case decision of
         Admit -> pure ()
         Refuse -> throwIO MkBudgetExhausted
-          { limit          = inCoreHours (limitAmount budget.limit)
-          , usedSoFar      = inCoreHours seen.used
-          , jobAtTimeLimit = inCoreHours cost
+          { limitInCoreHours   = inCoreHours (limitAmount budget.limit)
+          , usedInCoreHours    = inCoreHours seen.used
+          , jobCostInCoreHours = inCoreHours cost
           }
         Wait -> do
           unless hasWaited $

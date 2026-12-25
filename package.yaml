@@ -99,6 +99,7 @@ tests:
       - temporary
       - text
       - time
+      - unix
     ghc-options: -threaded
 
 executables:
