@@ -5,36 +5,35 @@
 
 module Hyperion.Main where
 
-import Control.Monad.Catch       (SomeException, try)
-import Data.Aeson                ((.=))
-import GHC.IO.Encoding           (setLocaleEncoding)
-import Hyperion.Cluster          (Cluster, ClusterEnv (..), ProgramInfo (..),
-                                  newClusterEnv, runCluster,
-                                  runDBWithProgramInfo, withWorkerExecutable)
-import Hyperion.Config           (HyperionConfig (..),
-                                  HyperionStaticConfig (..))
-import Hyperion.Database         qualified as DB
-import Hyperion.Log              qualified as Log
-import Hyperion.OsPath           ((<.>))
-import Hyperion.OsString         (toString)
-import Hyperion.ProgramId (newProgramId)
-import Hyperion.Remote           (runProcessLocalWithRT)
-import Hyperion.Server           (HyperionServer (..), withHyperionServer)
-import Hyperion.Slurm.Budget     (BudgetLimit, inCoreHours, limitAmount,
-                                  limitInCoreHours, withBudget, zeroBudget)
-import Hyperion.Util             (getMemoryFields)
-import Hyperion.Worker           (WorkerEnd (..), initWorkerRemoteTable,
-                                  runWorker, serviceNodeId)
+import Control.Monad.Catch    (SomeException, try)
+import Data.Aeson             ((.=))
+import GHC.IO.Encoding        (setLocaleEncoding)
+import Hyperion.Cluster       (Cluster, ClusterEnv (..), ProgramInfo (..),
+                               newClusterEnv, runCluster, runDBWithProgramInfo,
+                               withWorkerExecutable)
+import Hyperion.Config        (HyperionConfig (..), HyperionStaticConfig (..))
+import Hyperion.Database      qualified as DB
+import Hyperion.Log           qualified as Log
+import Hyperion.OsPath        ((<.>))
+import Hyperion.OsString      (toString)
+import Hyperion.ProgramId     (newProgramId)
+import Hyperion.Remote        (runProcessLocalWithRT)
+import Hyperion.Server        (HyperionServer (..), withHyperionServer)
+import Hyperion.Slurm.Budget  (Budget, BudgetLimit, inCoreHours, limitAmount,
+                               limitInCoreHours, withBudget, zeroBudget)
+import Hyperion.Util          (getMemoryFields)
+import Hyperion.Worker        (WorkerEnd (..), initWorkerRemoteTable, runWorker,
+                               serviceNodeId)
 import Hyperion.WorkerCommand (WorkerArguments (..), debugLogArg, workerOpts)
-import Network.BSD               (getHostName)
+import Network.BSD            (getHostName)
 import Options.Applicative
-import System.Environment        (getEnvironment)
-import System.Exit               (exitFailure)
-import System.IO                 (hSetEncoding, stderr, stdout, utf8)
-import System.Posix.Process      (getProcessID)
-import System.Posix.Signals      (Handler (..), installHandler, raiseSignal,
-                                  sigINT, sigTERM)
-import Text.Read                 (readMaybe)
+import System.Environment     (getEnvironment)
+import System.Exit            (exitFailure)
+import System.IO              (hSetEncoding, stderr, stdout, utf8)
+import System.Posix.Process   (getProcessID)
+import System.Posix.Signals   (Handler (..), installHandler, raiseSignal,
+                               sigINT, sigTERM)
+import Text.Read              (readMaybe)
 
 -- | The type for command-line options to 'hyperionMain'. Here @a@ is
 -- the type for program-specific options.  In practice we want @a@ to
@@ -138,7 +137,19 @@ hyperionMain
   -> (a -> Cluster ())
   -> IO ()
 hyperionMain programOpts mkHyperionConfig hyperionStaticConfig clusterProgram = withUtf8 $
-  execParser (opts programOpts) >>= \case
+  execParser (opts programOpts) >>=
+  runHyperion mkHyperionConfig hyperionStaticConfig (const clusterProgram)
+
+-- | What 'hyperionMain' does once the command line is parsed. The @'Cluster' ()@ action
+-- also gets the budget that the program's jobs are counted against.
+runHyperion
+  :: Show a
+  => (a -> HyperionConfig)
+  -> HyperionStaticConfig
+  -> (Budget -> a -> Cluster ())
+  -> HyperionOpts a
+  -> IO ()
+runHyperion mkHyperionConfig hyperionStaticConfig clusterProgram = \case
   HyperionWorker worker -> do
     Log.setThreshold worker.logThreshold
     Log.redirectToFile worker.logFile
@@ -195,7 +206,7 @@ hyperionMain programOpts mkHyperionConfig hyperionStaticConfig clusterProgram = 
       Log.redirectToFile masterLogFile
       logMasterInfo
       runDBWithProgramInfo programInfo DB.setupKeyValTable
-      try (runCluster clusterEnv (clusterProgram args)) >>= \case
+      try (runCluster clusterEnv (clusterProgram budget args)) >>= \case
         Left (e :: SomeException) -> Log.throw e
         Right ()                   -> Log.info "Finished" programId
     getMemoryFields >>= Log.event "Master ended"

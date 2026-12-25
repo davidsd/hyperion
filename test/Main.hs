@@ -22,17 +22,20 @@ import Control.Exception                          (ErrorCall (..),
                                                    finally, getMaskingState,
                                                    throwIO, try)
 import Control.Monad                              (forM_, forever, join,
-                                                   replicateM_, void, when)
+                                                   replicateM_, unless, void,
+                                                   when, (<=<))
 import Control.Monad.Catch                        qualified as Catch
 import Control.Monad.IO.Class                     (MonadIO, liftIO)
-import Control.Monad.Reader                       (ReaderT, ask, runReaderT)
+import Control.Monad.Reader                       (ReaderT, ask, asks,
+                                                   runReaderT)
 import Data.Aeson                                 ((.=))
 import Data.Aeson                                 qualified as Aeson
+import Data.Aeson.KeyMap                          qualified as KeyMap
 import Data.Binary                                qualified as Binary
 import Data.ByteString                            qualified as ByteString
 import Data.IORef                                 (IORef, modifyIORef, newIORef,
                                                    readIORef, writeIORef)
-import Data.List                                  (isInfixOf)
+import Data.List                                  (isInfixOf, isSuffixOf, sort)
 import Data.Map.Strict                            qualified as Map
 import Data.Maybe                                 (fromMaybe, isNothing)
 import Data.Set                                   qualified as Set
@@ -48,6 +51,11 @@ import Hyperion.Cluster                           (HasProgramInfo (..),
                                                    ProgramInfo (..),
                                                    slurmWorkerLauncher,
                                                    withWorkerExecutable)
+import Hyperion.ClusterProgram                    (ClusterProgram,
+                                                   UnknownProgram (..),
+                                                   clusterProgram, findProgram,
+                                                   indexByName)
+import Hyperion.ClusterProgram.Main               (clusterProgramsMain)
 import Hyperion.CommandLine                       (CommandLine (..))
 import Hyperion.Config                            (HyperionConfig (hyperionCommand),
                                                    HyperionStaticConfig (..),
@@ -77,6 +85,9 @@ import Hyperion.ProgramId                         (ProgramId (..))
 import Hyperion.Remote                            (defaultHostNameStrategy,
                                                    runProcessLocal,
                                                    runProcessLocalWithRT)
+import Hyperion.RunRecord                         (Code (..), Installation (..),
+                                                   programDescription,
+                                                   recordedCode)
 import Hyperion.Server                            (HyperionServer (..),
                                                    ServerState, listCancels,
                                                    newServerState)
@@ -148,9 +159,10 @@ import System.Directory                           (createDirectory,
                                                    setOwnerExecutable,
                                                    setPermissions)
 import System.Environment                         (getArgs, getEnv,
-                                                   getExecutablePath, setEnv)
+                                                   getExecutablePath, setEnv,
+                                                   withArgs)
 import System.Exit                                (ExitCode (..))
-import System.FilePath                            ((</>))
+import System.FilePath                            (makeRelative, (</>))
 import System.IO                                  (BufferMode (..), IOMode (..),
                                                    hFlush, hGetLine, hPutStrLn,
                                                    hSetBuffering, readFile',
@@ -160,7 +172,9 @@ import System.Posix.Process                       (getProcessID)
 import System.Posix.Signals                       (sigKILL, signalProcess)
 import System.Process                             (CreateProcess (..),
                                                    StdStream (..), callProcess,
-                                                   getPid, proc, readProcess,
+                                                   getPid, proc,
+                                                   readCreateProcessWithExitCode, readProcess,
+                                                   readProcessWithExitCode,
                                                    spawnProcess,
                                                    terminateProcess,
                                                    waitForProcess,
@@ -515,7 +529,96 @@ main = getArgs >>= \case
     _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
     _ :: UnknownJobs <- updateLedger budget
     getProcessID >>= signalProcess sigKILL
+  -- 'testProgramsMain', given a directory and the rest of the command line.
+  "programs" : dir : arguments -> withArgs arguments (testProgramsMain dir testPrograms)
+  "duplicates" : dir : arguments ->
+    withArgs arguments (testProgramsMain dir (testPrograms <> take 1 testPrograms))
   _ -> runTests
+
+-- | What a program of 'testPrograms' is given.
+newtype TestSettings = MkTestSettings { numPoints :: Int }
+
+instance Aeson.ToJSON TestSettings where
+  toJSON settings = Aeson.object [ "numPoints" .= settings.numPoints ]
+
+-- | They leave a file @ran@ beside their data directory when they start.
+testPrograms :: [ClusterProgram]
+testPrograms =
+  [ testProgram "test-finishes" "Ends without an error" (const (pure ()))
+  , testProgram "test-fails" "Ends with an error" $ const $
+      liftIO (throwIO (ErrorCall "with a password"))
+  , testProgram "test-waits" "Does not end" (const (forever (liftIO (threadDelay 1000000))))
+  , testProgram "test-spoils-data" "Puts a file where its data directory was" $ \dataDir ->
+      liftIO $ removeDirectoryRecursive dataDir >> writeFile dataDir ""
+  ]
+  where
+    testProgram name description go = clusterProgram name description (MkTestSettings 3) $
+      \settings -> do
+        programInfo <- asks toProgramInfo
+        -- Beside the database, as a test makes it impossible to write into the data directory.
+        liftIO $ writeFile (toString programInfo.programDatabase <> "-ran")
+          (show settings.numPoints)
+        go (toString programInfo.programDataDir)
+
+-- | The main function of an executable with these programs, which keeps everything in the
+-- given directory. It uses an external program @tool@ there.
+testProgramsMain :: FilePath -> [ClusterProgram] -> IO ()
+testProgramsMain dir = clusterProgramsMain
+  (defaultHyperionConfig (fromString dir)) { hyperionCommand = Just "/bin/true" }
+  defaultHyperionStaticConfig
+  MkInstallation
+    { code = recordedCode
+        "{\"site\":\"test-site\",\"repositories\":{\"here\":{\"commit\":\"abc\",\
+        \\"changes\":\"+new\",\"changedWithoutContents\":[]}},\"dependencies\":{}}"
+    , externalPrograms = Map.singleton "tool" MkProgram
+        { executable = fromString (dir </> "tool")
+        , environmentVariables = Map.singleton "SECRET" "swordfish"
+        }
+    }
+
+-- | What 'testProgramsMain' did with the given arguments.
+data ProgramsRun = MkProgramsRun
+  { exitCode :: ExitCode
+  , output   :: String -- ^ Also what it wrote to its standard error
+  , files    :: [FilePath] -- ^ In its directory, those in directories included
+  , records  :: [Aeson.Object]
+  }
+
+-- | Runs this program as the given one of its modes, @programs@ or @duplicates@, in the
+-- given directory with a @tool@ in it.
+runPrograms :: String -> FilePath -> [String] -> IO ProgramsRun
+runPrograms mode dir arguments = do
+  self <- getExecutablePath
+  (exitCode, out, err) <- readProcessWithExitCode self (mode : dir : arguments) ""
+  getProgramsRun dir exitCode (out <> err)
+
+getProgramsRun :: FilePath -> ExitCode -> String -> IO ProgramsRun
+getProgramsRun dir exitCode output = do
+  files <- lines <$> readProcess "find" [dir, "-type", "f", "-not", "-name", "tool"] ""
+  records <- mapM (Aeson.throwDecodeStrict <=< ByteString.readFile)
+    (filter ("/run-record.json" `isSuffixOf`) files)
+  pure MkProgramsRun
+    { exitCode = exitCode, output = output, files = files, records = records }
+
+withTool :: (FilePath -> IO a) -> IO a
+withTool go = withTestDir $ \dir -> writeScript (dir </> "tool") [] >> go dir
+
+-- | Waits until the condition holds, which is looked at a hundred times a second.
+waitUntil :: IO Bool -> IO ()
+waitUntil condition = do
+  holds <- condition
+  unless holds $ threadDelay 10000 >> waitUntil condition
+
+theRecord :: ProgramsRun -> IO Aeson.Object
+theRecord run = case run.records of
+  [record] -> pure record
+  records  -> assertFailure (show (length records) <> " records")
+
+-- | The run ended with an error before it made anything.
+assertRefused :: ProgramsRun -> IO ()
+assertRefused run = do
+  run.exitCode @?= ExitFailure 1
+  run.files @?= []
 
 -- | A short message, or for every other entry one that is longer than the
 -- buffer of a 'System.IO.Handle'.
@@ -1448,6 +1551,108 @@ runTests = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" 
           removeFileIfExists (file "a")
           doesFileExist (dir </> "a") >>= (@?= False)
     ]
+  , testGroup "programs that are started by name"
+    [ testCase "are listed with their descriptions" $ withTool $ \dir -> do
+        run <- runPrograms "programs" dir ["list"]
+        run.exitCode @?= ExitSuccess
+        run.files @?= []
+        lines run.output @?=
+          [ "test-fails        Ends with an error"
+          , "test-finishes     Ends without an error"
+          , "test-spoils-data  Puts a file where its data directory was"
+          , "test-waits        Does not end"
+          ]
+    , testCase "are shown with their settings and code, and are not started" $ withTool $ \dir -> do
+        run <- runPrograms "programs" dir ["show", "test-fails"]
+        run.exitCode @?= ExitSuccess
+        run.files @?= []
+        shown <- Aeson.throwDecodeStrictText (T.pack run.output)
+        KeyMap.lookup "settings" shown @?= Just (Aeson.object ["numPoints" .= (3 :: Int)])
+        KeyMap.lookup "site" shown @?= Just "test-site"
+    , testCase "with a name that none has are refused, with similar names" $ withTool $ \dir ->
+        forM_ [["master", "-p", "test-finished"], ["show", "test-finished"]] $ \arguments -> do
+          run <- runPrograms "programs" dir arguments
+          assertRefused run
+          assertBool run.output ("test-finishes" `isInfixOf` run.output)
+    , testCase "are refused if two have one name" $ withTool $ \dir ->
+        forM_ [["master", "-p", "test-fails"], ["list"]] $ \arguments -> do
+          run <- runPrograms "duplicates" dir arguments
+          assertRefused run
+          run.output @?= "More than one program is named test-finishes\n"
+    , testCase "are refused if an external program is missing" $ withTestDir $ \dir -> do
+        run <- runPrograms "programs" dir ["master", "-p", "test-finishes"]
+        assertRefused run
+        assertBool run.output ("cannot be run" `isInfixOf` run.output)
+    , testCase "are looked for also by a part of their names" $ do
+        programs <- either (assertFailure . show) pure (indexByName testPrograms)
+        case findProgram programs "FINI" of
+          Left unknown -> take 1 unknown.similarNames @?= ["test-finishes"]
+          Right found  -> assertFailure (show found)
+    ]
+  , testGroup "the record of a run"
+    [ testCase "that finishes says what was run, why, with what, and how it ended" $
+        withTool $ \dir -> do
+          run <- runPrograms "programs" dir
+            ["master", "-p", "test-finishes", "--reason", "to see it"]
+          run.exitCode @?= ExitSuccess
+          record <- theRecord run
+          forM_
+            [ ("program", "test-finishes"), ("description", "Ends without an error")
+            , ("reason", "to see it"), ("outcome", "finished"), ("site", "test-site")
+            , ("settings", Aeson.object ["numPoints" .= (3 :: Int)]), ("continues", Aeson.Null)
+            ] $ \(key, value) -> (key, KeyMap.lookup key record) @?= (key, Just value)
+          forM_ ["start", "end"] $ \key ->
+            assertBool (show key) (KeyMap.lookup key record `notElem` [Nothing, Just Aeson.Null])
+          -- The commit, its uncommitted changes and the external program, but no variables.
+          let text = show record
+          forM_ ["abc", "+new", dir </> "tool"] $ \part -> assertBool part (part `isInfixOf` text)
+          forM_ ["SECRET", "swordfish"] $ \part -> assertBool part (not (part `isInfixOf` text))
+    , testCase "names the database that it continues from, by its absolute path" $ withTool $ \dir -> do
+        first <- runPrograms "programs" dir ["master", "-p", "test-finishes"]
+        database <- case filter (".sqlite" `isSuffixOf`) first.files of
+          [file] -> pure file
+          files  -> assertFailure (show files)
+        -- The path is given as the user gives it, relative to where they are.
+        self <- getExecutablePath
+        let arguments = ["programs", dir, "master", "-p", "test-finishes", "-d", makeRelative dir database]
+        (exitCode, out, err) <- readCreateProcessWithExitCode (proc self arguments) { cwd = Just dir } ""
+        second <- getProgramsRun dir exitCode (out <> err)
+        sort (map (KeyMap.lookup "continues") second.records) @?=
+          [Just (Aeson.String (T.pack database)), Just Aeson.Null]
+    , testCase "that fails says so, without the text of the error" $ withTool $ \dir -> do
+        run <- runPrograms "programs" dir ["master", "-p", "test-fails"]
+        run.exitCode @?= ExitFailure 1
+        record <- theRecord run
+        KeyMap.lookup "outcome" record @?= Just "failed"
+        KeyMap.lookup "errorType" record @?= Just "ErrorCall"
+        assertBool "the text" (not ("password" `isInfixOf` show record))
+    , testCase "that is killed has no end" $ withTool $ \dir -> do
+        self <- getExecutablePath
+        let arguments = ["programs", dir, "master", "-p", "test-waits"]
+        run <- withCreateProcess (proc self arguments) $ \_ _ _ process -> do
+          waitUntil $ any ("-ran" `isSuffixOf`) . (.files) <$> getProgramsRun dir ExitSuccess ""
+          getPid process >>= mapM_ (signalProcess sigKILL)
+          exitCode <- waitForProcess process
+          getProgramsRun dir exitCode ""
+        run.exitCode @?= ExitFailure (-9)
+        record <- theRecord run
+        KeyMap.lookup "end" record @?= Just Aeson.Null
+        KeyMap.lookup "outcome" record @?= Nothing
+    , testCase "that cannot be written at the start stops the program" $ withTool $ \dir -> do
+        writeFile (dir </> "data") ""
+        run <- runPrograms "programs" dir ["master", "-p", "test-finishes"]
+        run.exitCode @?= ExitFailure 1
+        assertBool "ran" (not (any ("-ran" `isSuffixOf`) run.files))
+    , testCase "that cannot be completed does not make the program fail" $ withTool $ \dir -> do
+        run <- runPrograms "programs" dir ["master", "-p", "test-spoils-data"]
+        run.exitCode @?= ExitSuccess
+        length run.records @?= 0
+    , testCase "says it if the build did not write down the code" $ do
+        let fields = programDescription (clusterProgram "p" "" () (const (pure ())))
+              NotRecorded Map.empty
+        lookup "site" fields @?= Just Aeson.Null
+        lookup "code" fields @?= Just "not recorded when the executable was built"
+    ]
   , testCase "the nodes of a job are what scontrol makes of Slurm's list" $
       withTestDir $ \dir -> do
         writeScript (dir </> "scontrol")
@@ -1460,13 +1665,14 @@ runTests = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" 
         withPath (dir <> ":" <> path) (try getJobNodes) >>= \case
           Left (ScontrolFailed _) -> pure ()
           other                   -> assertFailure (show other)
-  , testCase "what is to be tried at most 0 times is tried once" $ do
-      tries <- newIORef (0 :: Int)
-      result <- try $ retryRepeated (AtMost 0) (try @ErrorCall) $ do
-        modifyIORef tries (+ 1)
-        throwIO (ErrorCall "no luck") :: IO ()
-      count <- readIORef tries
-      (result, count) @?= (Left (ErrorCall "no luck"), 1)
+  , testCase "what is to be tried at most once, or 0 times, is tried once" $
+      forM_ [0, 1] $ \most -> do
+        tries <- newIORef (0 :: Int)
+        result <- try $ retryRepeated (AtMost most) (try @ErrorCall) $ do
+          modifyIORef tries (+ 1)
+          throwIO (ErrorCall "no luck") :: IO ()
+        count <- readIORef tries
+        (result, count) @?= (Left (ErrorCall "no luck"), 1)
   ]
   where
     testWorker = exampleWorker (ServiceId "svc") "w.log"

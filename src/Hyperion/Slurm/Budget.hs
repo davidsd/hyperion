@@ -51,6 +51,7 @@ module Hyperion.Slurm.Budget
   , limitAmount
     -- * The budget
   , Budget
+  , budgetLimit
   , withBudget
   , JobSize (..)
   , jobSize
@@ -198,6 +199,9 @@ data Budget = MkBudget
   , billingPerCpu :: BillingPerCpu
   , ledger        :: TVar Ledger
   }
+
+budgetLimit :: Budget -> BudgetLimit
+budgetLimit budget = budget.limit
 
 -- | The jobs counted against a budget so far.
 readLedger :: Budget -> IO Ledger

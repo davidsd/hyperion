@@ -19,6 +19,7 @@ library:
       cpp-options: -DUSE_EXTERNAL_HOSTNAME
   dependencies:
     - aeson
+    - aeson-pretty
     - async
     - attoparsec
     - base

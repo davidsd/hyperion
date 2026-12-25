@@ -24,6 +24,31 @@ Installation and Running
 
 - Run an example computation: (TODO)
   
+Programs that are started by name
+---------------------------------
+
+An executable can hold a list of programs. Each is a value: a name, a one-line
+description, its settings, and a function that takes the settings.
+
+```haskell
+main :: IO ()
+main = clusterProgramsMain config staticConfig installation
+  [ clusterProgram "largest-root" "The largest root of a polynomial"
+      MkRootSearch { coefficients = [-2, 0, 1], digits = 30 }
+      searchRoot
+  ]
+```
+
+- `master -p NAME` runs a program. `list` prints all of them, and `show NAME` the settings
+  of one, with the code and the external programs that it would run with.
+- Each run writes a record, `run-record.json`, into its data directory: the program with
+  its settings, the reason given with `--reason`, the code, the site, the external programs,
+  the database it continues from, its start, end, outcome and cost. A run that was killed
+  has a record whose `end` is `null`.
+- A program that cannot write its record at the start does not run. If the record cannot
+  be completed at the end, that is only logged.
+- How the executable knows its code is up to its build: see `Hyperion.RunRecord.recordedCode`.
+
 Budget for Slurm jobs
 ---------------------
 
