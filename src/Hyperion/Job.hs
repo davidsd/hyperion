@@ -18,6 +18,7 @@ import Control.Monad.Reader        (ReaderT, asks, local, runReaderT)
 import Control.Monad.Trans         (lift)
 import Control.Monad.Trans.Cont    (ContT (..), evalContT)
 import Data.Binary                 (Binary)
+import Data.List                   (isPrefixOf)
 import Data.Map                    (Map)
 import Data.Map                    qualified as Map
 import Data.Maybe                  (catMaybes, isNothing)
@@ -55,6 +56,7 @@ import Hyperion.Worker             (RemoteProcessRunner, Service (..),
 import Hyperion.WorkerCpuPool      (NumCPUs, SSHError, WorkerAddr,
                                     WorkerCpuPool)
 import Hyperion.WorkerCpuPool      qualified as WCP
+import System.Environment          (getEnvironment)
 
 -- * General comments
 -- $
@@ -173,6 +175,7 @@ defaultPoolLauncher workerCpuPool launcherMap nCpus = WorkerLauncher
   , onRemoteError     = \e _ -> throwM e
   , storeCancelAction = emptyStoreCancelAction
   , onServiceExit     = emptyOnServiceExit
+  , launchLogLevel    = Log.Debug
   }
 
 -- | Runs the 'Job' monad assuming we are inside a SLURM job. In
@@ -188,21 +191,23 @@ defaultPoolLauncher workerCpuPool launcherMap nCpus = WorkerLauncher
 -- the static configuration as initialized by 'initWorkerRemoteTable'
 runJobSlurm :: ProgramInfo -> Job a -> Process a
 runJobSlurm programInfo go = do
+  environment <- liftIO getEnvironment
+  Log.info "Slurm's variables" (filter (("SLURM_" `isPrefixOf`) . fst) environment)
   dbConfig <- liftIO $ dbConfigFromProgramInfo programInfo
   nodes <- liftIO WCP.getSlurmAddrs
   nodeCpus <- liftIO Slurm.getNTasksPerNode
   period <- liftIO Slurm.lookupJobPeriod
-  when (isNothing period) $ Log.warn
-    "Slurm does not say when this job ends, so its computation has no deadline"
-    ("SLURM_JOB_START_TIME, SLURM_JOB_END_TIME" :: String)
+  when (isNothing period) $ Log.textAt Log.Warn
+    "Slurm does not say when this job ends (SLURM_JOB_START_TIME, SLURM_JOB_END_TIME), \
+    \so its computation has no deadline"
   maybeLogFile <- Log.getLogFile
   staticConfig <- getWorkerStaticConfig
   let
     nodeLauncherConfig = NodeLauncherConfig
       { nodeLogDir = case maybeLogFile of
           Just logFile -> dropExtension logFile
-          -- Fallback case for when Log.currentLogFile has not been
-          -- set. This should never happen.
+          -- Fallback case for when Log.redirectToFile has not been
+          -- called. This should never happen.
           Nothing      -> programLogDir programInfo </> "workers" </> "workers"
       , nodeStaticConfig = staticConfig
       }
@@ -233,12 +238,10 @@ dummyProgramInfo = ProgramInfo
 
 -- | Runs the 'Job' locally in IO without using any information from a
 -- SLURM environment, with some basic default settings. This function
--- is provided primarily for testing. Logs go to 'stderr', which is
--- line-buffered while the 'Job' runs. As in a worker,
+-- is provided primarily for testing. Logs go to 'stderr'. As in a worker,
 -- 'getWorkerStaticConfig' returns the given 'HyperionStaticConfig'.
 runJobLocal :: HyperionStaticConfig -> ProgramInfo -> Job a -> IO a
 runJobLocal staticConfig programInfo go =
-  Log.withLineBufferedStderr $
   runProcessLocalWithRT (hostNameStrategy staticConfig)
     (initWorkerRemoteTable staticConfig Nothing) $ do
   dbConfig <- liftIO $ dbConfigFromProgramInfo programInfo
@@ -254,6 +257,7 @@ runJobLocal staticConfig programInfo go =
       , onRemoteError     = \e _ -> throwM e
       , storeCancelAction = emptyStoreCancelAction
       , onServiceExit     = emptyOnServiceExit
+      , launchLogLevel    = Log.Debug
       }
   runReaderT go $ JobEnv
     { jobDatabaseConfig    = dbConfig
@@ -289,19 +293,21 @@ workerLauncherWithRunCmd
   -> m (WorkerLauncher JobId)
 workerLauncherWithRunCmd workerCommand logDir runCmd = liftIO $ do
   hyperionExec <- myExecutable
+  logThreshold <- Log.getThreshold
   pure $ WorkerLauncher
     { withLaunchedWorker = \serviceIdToLogPath service goJobId -> do
         let jobId = JobName (serviceIdToText service.serviceId)
             logFile = case serviceIdToLogPath of
               Just toPath -> toPath service.serviceId
               Nothing     -> logDir </> serviceIdToOsString service.serviceId <.> "log"
-        runCmd $ workerCommand $ hyperionWorkerCommand hyperionExec service logFile
+        runCmd $ workerCommand $ hyperionWorkerCommand logThreshold hyperionExec service logFile
         goJobId jobId
     , overrideToLogPath = Nothing
     , connectionTimeout = Just timeForJobWorkerToConnect
     , onRemoteError     = \e _ -> throwM e
     , storeCancelAction = emptyStoreCancelAction
     , onServiceExit     = emptyOnServiceExit
+    , launchLogLevel    = Log.Debug
     }
 
 -- | Given a `NodeLauncherConfig` and a 'WorkerAddr' runs the

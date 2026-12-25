@@ -134,7 +134,7 @@ extVarServer name var = do
 
     forClient :: (Typeable b, Binary b) => Text -> SendPort b -> IO b -> Process ()
     forClient cmd client run = do
-      Log.text $ cmd <> " (" <> pack (show eVar) <> ")"
+      Log.textAt Log.Debug $ cmd <> " (" <> pack (show eVar) <> ")"
       void $ spawnLocal $ liftIO run >>= sendChan client
       go
 

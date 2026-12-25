@@ -113,6 +113,10 @@ data WorkerLauncher j = WorkerLauncher
   , storeCancelAction  :: ServiceId -> j -> IO () -> Process ()
     -- | A hook to run an action when the given Service is finished.
   , onServiceExit      :: ServiceId -> Process ()
+    -- | The level at which the log says that a worker is started, has
+    -- connected and is no longer used: 'Log.Info' if a worker is a Slurm
+    -- job, 'Log.Debug' if there can be thousands of them in one job.
+  , launchLogLevel     :: Log.Level
   }
 
 -- | Type for basic master to worker messaging
@@ -180,24 +184,24 @@ runWorker service = do
   let
     myWorkerInfo = MkWorkerInfo selfNodeId controlSendPort
     connectToMaster = do
-      Log.info "Connecting to master" service
+      Log.debug "Connecting to master" service
       sendChan service.workerInfoPort myWorkerInfo
       receiveChanTimeout (10*1000*1000) controlReceivePort
 
   runMaybeT (asum (replicate 5 (MaybeT connectToMaster))) >>= \case
     Just Connected -> do
-      Log.text "Successfully connected to master."
+      Log.textAt Log.Debug "Successfully connected to master."
       liftIO hideOpenFilesFromPrograms
       _ :: MonitorRef <- monitorNode (serviceNodeId service)
       receiveWait
         [ matchChan controlReceivePort $ \case
             Connected -> Log.throwError "Unexpected 'Connected' received."
-            ShutDown  -> Log.text "Shutting down." >> pure ToldToShutDown
+            ShutDown  -> Log.textAt Log.Debug "Shutting down." >> pure ToldToShutDown
         , match $ \(NodeMonitorNotification _ _ reason) -> do
-            Log.info "The master is gone. Shutting down" reason
+            Log.warn "The master is gone. Shutting down" reason
             pure (MasterGone reason)
         ]
-    _ -> Log.text "Couldn't connect to master" >> die ()
+    _ -> Log.valueAt Log.Error "Couldn't connect to the master of" service >> die ()
 
 -- | Programs that this process starts from now on do not inherit the
 -- files and connections it has open, other than standard input, output
@@ -255,7 +259,7 @@ withWorkerOfId launcher serviceId go = do
   let myService = MkService serviceId workerInfoSendPort
   -- Start a remote worker with instructions to contact this 'Service'
   withLaunchedWorker launcher launcher.overrideToLogPath myService $ \jobId -> do
-    Log.info "Deployed worker" (serviceId, jobId)
+    Log.valueAt launcher.launchLogLevel "Deployed worker" (serviceId, jobId)
     myThread <- liftIO myThreadId
     let cancelMe = throwTo myThread (RemoteError serviceId RemoteAsyncCancelled)
     launcher.storeCancelAction serviceId jobId cancelMe
@@ -266,13 +270,13 @@ withWorkerOfId launcher serviceId go = do
         case connectionResult of
           Nothing -> Log.throw (WorkerConnectionTimeout serviceId)
           Just workerInfo -> do
-            Log.info "Acquired worker" (serviceId, jobId, workerInfo.workerNodeId)
+            Log.valueAt launcher.launchLogLevel "Acquired worker" (serviceId, jobId, workerInfo.workerNodeId)
             -- Confirm that the worker connected successfully
             sendChan workerInfo.workerControlSendPort Connected
             return workerInfo
       -- Send the 'ShutDown' message to the worker
       releaseWorker workerInfo = do
-        Log.info "Worker finished" (serviceId, jobId)
+        Log.valueAt launcher.launchLogLevel "Worker finished" (serviceId, jobId)
         launcher.onServiceExit serviceId
         sendChan workerInfo.workerControlSendPort ShutDown
       useWorker workerInfo = go workerInfo.workerNodeId

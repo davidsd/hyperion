@@ -28,7 +28,6 @@ library:
     - binaryhash
     - bytestring
     - bytestring-conversion
-    - concurrent-output
     - constraints
     - containers
     - directory
@@ -51,7 +50,6 @@ library:
     - network-transport-tcp
     - optparse-applicative
     - os-string
-    - pretty
     - pretty-show
     - process
     - random

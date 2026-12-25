@@ -347,10 +347,13 @@ slurmWorkerLauncher emailAddr workerCommand hyperionExec serverState holdPort sb
         -- logSbatchError). We do not allow an SbatchError to
         -- propagate up from here because there is no obvious way to
         -- recover. TODO: maybe use the Server?
-        submit =
+        submit = do
+          logThreshold <- Log.getThreshold
+          let (cmd, args) = workerCommand $
+                hyperionWorkerCommand logThreshold hyperionExec service logFile
           submitWithin budget (jobSize opts') $
-          retryExponential (try @IO @SbatchError) logSbatchError $
-          sbatchCommand opts' cmd args
+            retryExponential (try @IO @SbatchError) logSbatchError $
+            sbatchCommand opts' cmd args
         progId = programId progInfo
         defaultToLogPath serviceId = programLogDir progInfo </> serviceIdToOsString serviceId <.> "log"
         logFile = fromMaybe defaultToLogPath serviceIdToLogPath service.serviceId
@@ -358,7 +361,6 @@ slurmWorkerLauncher emailAddr workerCommand hyperionExec serverState holdPort sb
           { jobName = Just $ maybe "" (<> "-") opts.jobName
               <> programIdToOsString progId <> "-" <> serviceIdToOsString service.serviceId
           }
-        (cmd, args) = workerCommand $ hyperionWorkerCommand hyperionExec service logFile
         logSbatchError e = do
           Log.err e
           emailAlertUser (e, progInfo, service)
@@ -371,3 +373,5 @@ slurmWorkerLauncher emailAddr workerCommand hyperionExec serverState holdPort sb
 
     onServiceExit :: ServiceId -> Process ()
     onServiceExit = Server.onServiceExit serverState
+
+    launchLogLevel = Log.Info

@@ -11,6 +11,7 @@ import Control.Exception          (IOException)
 import Control.Monad              (liftM2, replicateM, (<=<))
 import Control.Monad.Catch        (MonadCatch, SomeException, handle, try)
 import Control.Monad.IO.Class     (MonadIO, liftIO)
+import Data.Aeson                 (Series, (.=))
 import Data.Base64.Types          qualified as B64
 import Data.Binary                (Binary, Word64, decodeOrFail, encode)
 import Data.ByteString.Base64.URL qualified as B64URL
@@ -30,7 +31,7 @@ import Hyperion.OsPath            (OsPath, replaceDirectory)
 import Hyperion.OsString          (OsString, encodeUtf, hashBase64SafeOsString,
                                    toString)
 import Network.Mail.Mime          (Address (..), renderSendMail, simpleMail')
-import Numeric                    (showFFloat, showIntAtBase)
+import Numeric                    (showIntAtBase)
 import System.Directory.OsPath    (copyFile, createDirectoryIfMissing)
 import System.IO                  (readFile')
 import System.IO.Unsafe           (unsafePerformIO)
@@ -328,17 +329,13 @@ peakResidentSetSizeChildren = (.maxResidentSetSize) <$> RUsage.get RUsage.Childr
 peakResidentSetSizeSelfOrChildren :: IO Word64
 peakResidentSetSizeSelfOrChildren = liftM2 max peakResidentSetSizeSelf peakResidentSetSizeChildren
 
-logMemoryUsage :: IO ()
-logMemoryUsage = do
+-- | The peak memory of this process, and the largest of the programs it ran that have
+-- ended, as fields of a log entry.
+getMemoryFields :: IO [Series]
+getMemoryFields = do
   selfMaxRSS     <- peakResidentSetSizeSelf
   childrenMaxRSS <- peakResidentSetSizeChildren
-  let
-    -- KB to GB
-    toGB m = fromIntegral @_ @Double m / 1024 / 1024
-    showMem m = Text.pack $ showFFloat (Just 3) (toGB m) " GB"
-  Log.text $ mconcat
-    [ "Max resident set size: self: "
-    , showMem selfMaxRSS
-    , ", children: "
-    , showMem childrenMaxRSS
+  pure
+    [ "maxResidentBytes"         .= (selfMaxRSS * 1024)
+    , "childrenMaxResidentBytes" .= (childrenMaxRSS * 1024)
     ]

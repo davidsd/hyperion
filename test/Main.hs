@@ -6,7 +6,8 @@
 module Main (main) where
 
 import Control.Concurrent                         (threadDelay)
-import Control.Concurrent.Async                   (Async, async, cancel, poll,
+import Control.Concurrent.Async                   (Async, async, cancel,
+                                                   forConcurrently_, poll,
                                                    wait, withAsync)
 import Control.Concurrent.MVar                    (MVar, newEmptyMVar, putMVar,
                                                    takeMVar)
@@ -20,11 +21,12 @@ import Control.Exception                          (ErrorCall (..),
                                                    MaskingState (..), bracket_,
                                                    finally, getMaskingState,
                                                    throwIO, try)
-import Control.Monad                              (forever, join, replicateM_,
-                                                   when)
+import Control.Monad                              (forM_, forever, join,
+                                                   replicateM_, when)
 import Control.Monad.Catch                        qualified as Catch
 import Control.Monad.IO.Class                     (MonadIO, liftIO)
 import Control.Monad.Reader                       (ReaderT, ask, runReaderT)
+import Data.Aeson                                 ((.=))
 import Data.Aeson                                 qualified as Aeson
 import Data.Binary                                qualified as Binary
 import Data.ByteString                            qualified as ByteString
@@ -32,11 +34,15 @@ import Data.IORef                                 (IORef, modifyIORef, newIORef,
                                                    readIORef, writeIORef)
 import Data.List                                  (isInfixOf)
 import Data.Map.Strict                            qualified as Map
-import Data.Maybe                                 (isNothing)
+import Data.Maybe                                 (fromMaybe, isNothing)
 import Data.Set                                   qualified as Set
 import Data.Text                                  (Text)
 import Data.Text                                  qualified as T
+import Data.Text.Encoding                         qualified as T
 import Data.Time.Clock.POSIX                      (posixSecondsToUTCTime)
+import Data.Time.Format                           (defaultTimeLocale,
+                                                   parseTimeM)
+import Data.Time.LocalTime                        (ZonedTime)
 import Database.SQLite.Simple                     qualified as Sql
 import Hyperion.Cluster                           (HasProgramInfo (..),
                                                    ProgramInfo (..),
@@ -47,6 +53,7 @@ import Hyperion.Database                          qualified as DB
 import Hyperion.Job                               (defaultPoolLauncher,
                                                    timeForJobWorkerToConnect,
                                                    workerLauncherWithRunCmd)
+import Hyperion.Log                               qualified as Log
 import Hyperion.Main                              (HyperionOpts (..),
                                                    hyperionOpts)
 import Hyperion.OsPath                            (OsPath)
@@ -118,7 +125,8 @@ import Network.Transport.TCP                      qualified as NT
 import Options.Applicative                        (ParserResult (..),
                                                    defaultPrefs, execParserPure,
                                                    info)
-import System.Directory                           (doesDirectoryExist,
+import System.Directory                           (createDirectory,
+                                                   doesDirectoryExist,
                                                    doesFileExist,
                                                    getPermissions,
                                                    removeDirectoryRecursive,
@@ -128,13 +136,17 @@ import System.Environment                         (getArgs, getEnv,
                                                    getExecutablePath, setEnv)
 import System.Exit                                (ExitCode (..))
 import System.FilePath                            ((</>))
-import System.IO                                  (IOMode (..), hFlush,
+import System.IO                                  (BufferMode (..),
+                                                   IOMode (..), hFlush,
                                                    hGetLine, hPutStrLn,
-                                                   readFile', stdout, withFile)
+                                                   hSetBuffering, readFile',
+                                                   stderr, stdout, withFile)
 import System.IO.Temp                             (withSystemTempDirectory)
+import System.Posix.Process                       (getProcessID)
 import System.Posix.Signals                       (sigKILL, signalProcess)
 import System.Process                             (CreateProcess (..),
-                                                   StdStream (..), getPid, proc,
+                                                   StdStream (..), callProcess,
+                                                   getPid, proc,
                                                    readProcess, spawnProcess,
                                                    terminateProcess,
                                                    waitForProcess,
@@ -153,6 +165,7 @@ import Test.Tasty.HUnit                           (assertBool, assertFailure,
 exampleWorker :: ServiceId -> OsPath -> Worker
 exampleWorker serviceId logFile = Worker
   { workerLogFile = logFile
+  , workerLogThreshold = Log.Info
   , workerService = MkService
       { serviceId      = serviceId
       , workerInfoPort = SendPort SendPortId
@@ -168,14 +181,14 @@ exampleWorker serviceId logFile = Worker
 -- | The command that runs the given worker.
 commandOf :: Worker -> (OsString, [OsString])
 commandOf worker =
-  hyperionWorkerCommand "/bin/bfss-exe" (workerService worker) (workerLogFile worker)
+  hyperionWorkerCommand (workerLogThreshold worker) "/bin/bfss-exe" (workerService worker) (workerLogFile worker)
 
 -- | Parses the given arguments as hyperion's command line does.
 parseWorker :: [String] -> IO Worker
 parseWorker args =
   case execParserPure defaultPrefs (info (hyperionOpts (pure ())) mempty) args of
     Success (HyperionWorker worker) -> pure worker
-    Success (HyperionMaster _ ())   -> assertFailure "parsed as a master"
+    Success (HyperionMaster _ _ ()) -> assertFailure "parsed as a master"
     Failure failure                 -> assertFailure ("parse failed: " <> show failure)
     CompletionInvoked _             -> assertFailure "completion invoked"
 
@@ -323,11 +336,11 @@ cancelledIn dir = do
   if wasRun then Just . lines <$> readFile' (dir </> "cancelled") else pure Nothing
 
 -- | The master's options, if its command line with the given arguments parses.
-parseMaster :: [String] -> Maybe BudgetLimit
+parseMaster :: [String] -> Maybe (Log.Level, BudgetLimit)
 parseMaster options =
   case execParserPure defaultPrefs (info (hyperionOpts (pure ())) mempty) ("master" : options) of
-    Success (HyperionMaster limit ()) -> Just limit
-    _                                 -> Nothing
+    Success (HyperionMaster logThreshold limit ()) -> Just (logThreshold, limit)
+    _                                              -> Nothing
 
 -- | A job of 4 CPUs for 2 hours: 8 core-hours at its time limit.
 eightCoreHours :: JobSize
@@ -401,6 +414,7 @@ threadLauncher worker = WorkerLauncher
   , onRemoteError      = \e _ -> Catch.throwM e
   , storeCancelAction  = emptyStoreCancelAction
   , onServiceExit      = emptyOnServiceExit
+  , launchLogLevel     = Log.Info
   }
 
 -- | Launches any number of workers in threads. The action that cancels the last one is
@@ -448,7 +462,69 @@ main = getArgs >>= \case
     putStrLn "claimed"
     hFlush stdout
     forever (threadDelay 1000000)
+  ["log", file, threads, entries] -> do
+    Log.redirectToFile (fromString file)
+    forConcurrently_ [1 .. read threads :: Int] $ \thread ->
+      forM_ [1 .. read entries :: Int] $ \entry ->
+        Log.info (messageOf entry) (thread, entry)
+    getProcessID >>= signalProcess sigKILL
+  ["log-kinds", file] -> do
+    Log.redirectToFile (fromString file)
+    -- As after a redirection made by other means. No entry may wait in the buffer.
+    hSetBuffering stderr (BlockBuffering Nothing)
+    Log.getLogFile >>= Log.info "log file" . (== Just (fromString file))
+    Log.text "two\nlines\r\n"
+    Log.info "value" (Just "a\nb" :: Maybe String)
+    Log.warn "careful" (1 :: Int)
+    Log.debug "left out" (error "computed" :: Int)
+    Log.setThreshold Log.Debug
+    Log.debug "kept" (2 :: Int)
+    Log.event "Ran" ["program" .= ("a\nb" :: Text), "exitCode" .= (0 :: Int)]
+    Log.err (ErrorCall "broken")
+    putStrLn "from stdout"
+    callProcess "echo" ["from a program"]
+    _ <- try @ErrorCall (Log.throwError "λ")
+    getProcessID >>= signalProcess sigKILL
+  -- With the stand-in sacct of 'withFakeSacct' on PATH.
+  ["log-budget", file] -> do
+    Log.redirectToFile (fromString file)
+    budget <- budgetOf 20
+    _ :: JobNumber <- submitWithin budget eightCoreHours (pure (MkJobNumber "7"))
+    _ :: UnknownJobs <- accountOnce budget
+    getProcessID >>= signalProcess sigKILL
   _ -> runTests
+
+-- | A short message, or for every other entry one that is longer than the
+-- buffer of a 'System.IO.Handle'.
+messageOf :: Int -> Text
+messageOf entry
+  | even entry = "short"
+  | otherwise  = T.replicate 1000 "0123456789"
+
+-- | The lines of the log of this program, run with the given arguments. It is
+-- killed when it has made its last entry. The file has a line before it starts, which
+-- has to stay, and is left out here.
+logOfKilled :: String -> [String] -> IO [Text]
+logOfKilled mode arguments = withTestDir $ \dir -> do
+  self <- getExecutablePath
+  let file = dir </> "logs" </> "the.log"
+  createDirectory (dir </> "logs")
+  writeFile file "earlier\n"
+  process <- spawnProcess self (mode : file : arguments)
+  end <- waitForProcess process
+  end @?= ExitFailure (-9)
+  found <- T.lines . T.decodeUtf8 <$> ByteString.readFile file
+  take 1 found @?= ["earlier"]
+  pure (drop 1 found)
+
+-- | The rest of a log entry after its time, if it begins with one.
+afterTime :: Text -> Maybe Text
+afterTime line = case T.breakOn " " line of
+  (time, rest)
+    | T.length time == T.length "2026-12-22T22:32:34.123-08:00"
+    , Just _ <- parseTimeM @Maybe @ZonedTime False defaultTimeLocale "%Y-%m-%dT%H:%M:%S%Q%Ez" (T.unpack time)
+    -> T.stripPrefix " " rest
+  _ -> Nothing
 
 -- Sequential: several tests change PATH, which all tests share.
 runTests :: IO ()
@@ -457,6 +533,12 @@ runTests = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" 
     [ testCase "log file in a job's log directory" $ do
         let worker = exampleWorker (ServiceId "gd")
               "/expanse/lustre/scratch/dsd/temp_project/logs/2026-10/GjiQl/0/exp-8-21.53.log"
+        parsed <- parseWorker (map toString (snd (commandOf worker)))
+        parsed @?= worker
+    , testCase "--debug-log sets the master's threshold, which is INFO without it" $
+        map (fmap fst . parseMaster) [[], ["--debug-log"]] @?= [Just Log.Info, Just Log.Debug]
+    , testCase "with entries for looking for a fault in its log" $ do
+        let worker = (exampleWorker (ServiceId "gd") "w.log") { workerLogThreshold = Log.Debug }
         parsed <- parseWorker (map toString (snd (commandOf worker)))
         parsed @?= worker
     , testCase "through sh, log file path with spaces" $
@@ -623,6 +705,33 @@ runTests = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" 
           withAsync (forever (readProcess "true" [] "")) $ \_ ->
             replicateM_ 1000 claim
     ]
+  , testGroup "the log of a program that is killed"
+    [ testCase "has every entry of every thread, each on a line of its own" $ do
+        let threads = 8
+            entries = 200
+        found <- logOfKilled "log" [show threads, show entries]
+        let expected = Set.fromList
+              [ Just ("INFO " <> messageOf entry <> ": " <> T.pack (show (thread, entry)))
+              | thread <- [1 .. threads], entry <- [1 .. entries] ]
+            got = Set.fromList (map afterTime found)
+        -- Counts, since the entries themselves are megabytes.
+        (Set.size (expected Set.\\ got), Set.size (got Set.\\ expected)) @?= (0, 0)
+        length found @?= threads * entries
+    , testCase "gives the time, the level and the message on one line, from the threshold up" $ do
+        found <- logOfKilled "log-kinds" []
+        map (\line -> fromMaybe line (afterTime line)) found @?=
+          [ "INFO log file: True"
+          , "INFO two\\nlines\\r"
+          , "INFO value: Just \"a\\nb\""
+          , "WARN careful: 1"
+          , "DEBUG kept: 2"
+          , "INFO Ran {\"program\":\"a\\nb\",\"exitCode\":0}"
+          , "ERROR broken"
+          , "from stdout"
+          , "from a program"
+          , "ERROR λ"
+          ]
+    ]
   , testGroup "the database"
     [ testCase "is written to once another connection has given up its lock" $ do
         -- Without the wait for the lock, the insert fails and is tried again
@@ -736,7 +845,7 @@ runTests = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" 
     ]
   , dependentTestGroup "the budget for Slurm jobs" AllFinish
     [ testCase "--core-hours is a finite number, not negative, and 0 if it is left out" $
-        map (fmap limitAmount . parseMaster)
+        map (fmap (limitAmount . snd) . parseMaster)
           [ [], ["--core-hours", "100"], ["--core-hours", "0.5"], ["--core-hours=0"], ["--core-hours=-5"]
           , ["--core-hours", "NaN"], ["--core-hours", "Infinity"], ["--core-hours", "1e999"]
           , ["--core-hours", "0.0002"] ]
@@ -768,6 +877,14 @@ runTests = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" 
           ended @?= emptyLedger { used = coreHours 4 }
           job @?= MkJobNumber "7"
           [unknownWhileRunning, unknownWhenEnded] @?= replicate 2 (MkUnknownJobs Set.empty)
+    , testCase "the log says how a job ended, what it used and what the budget is" $
+        withTestDir $ \dir -> withFakeSacct dir $ do
+          sacctSays dir ["7|TIMEOUT|1800|main|billing=4,cpu=4,node=1|billing=8,cpu=8,node=1"]
+          found <- logOfKilled "log-budget" []
+          map afterTime found @?=
+            [ Just "INFO Job ended {\"job\":\"7\",\"state\":\"TIMEOUT\",\"coreHoursUsed\":4.0}"
+            , Just "INFO Budget {\"coreHoursUsed\":4.0,\"coreHoursBudget\":20.0}"
+            ]
     , testCase "a job is counted in units of what its partition bills for a CPU" $
         withTestDir $ \dir -> withFakeSacct dir $ do
           weights <- either (assertFailure . show) pure (parseBillingPerCpu expansePartitions)
@@ -1039,7 +1156,8 @@ runTests = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" 
   , testGroup "an external program"
     [ testCase "is started by the launcher, after the launcher's own arguments" $
         Program.mpiCommand mpirun OnePerTask tool ["--size", "512"] @?= MkCommand
-          { executable = "/opt/mpi/bin/mpirun"
+          { program = "/opt/tool/bin/tool"
+          , executable = "/opt/mpi/bin/mpirun"
           , arguments = ["--bind-to", "none", "/opt/tool/bin/tool", "--size", "512"]
           , environmentVariables = Map.fromList
               [("A", "of the program"), ("B", "of the launcher"), ("C", "of the program")]
@@ -1053,7 +1171,8 @@ runTests = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" 
           @?= ["--bind-to", "none", "-n", "1", "/opt/tool/bin/tool", "--size", "512"]
     , testCase "by itself is the program and its arguments" $
         Program.command tool ["--size", "512"] @?= MkCommand
-          { executable = "/opt/tool/bin/tool"
+          { program = "/opt/tool/bin/tool"
+          , executable = "/opt/tool/bin/tool"
           , arguments = ["--size", "512"]
           , environmentVariables = Map.fromList [("A", "of the program"), ("C", "of the program")]
           , launchRetry = Nothing

@@ -80,6 +80,7 @@ import Control.Concurrent.STM        (TVar, atomically, check, modifyTVar',
 import Control.Exception             (Exception, finally, mask, onException,
                                       throwIO, try)
 import Control.Monad                 (forM_, unless, when)
+import Data.Aeson                    ((.=))
 import Data.List.NonEmpty            qualified as NonEmpty
 import Data.Map.Strict               (Map)
 import Data.Map.Strict               qualified as Map
@@ -89,7 +90,7 @@ import Data.Time.Clock               (NominalDiffTime)
 import Hyperion.Log                  qualified as Log
 import Hyperion.Slurm.BillingWeights (BillingPerCpu, billingPerCpuIn,
                                       readBillingPerCpu, unweighted)
-import Hyperion.Slurm.JobId          (JobNumber)
+import Hyperion.Slurm.JobId          (JobNumber, jobNumberText)
 import Hyperion.Slurm.Sacct          (JobAccount (..), JobState (..),
                                       SacctError, checkSacctAnswers,
                                       getJobAccounts)
@@ -304,10 +305,16 @@ accountOnce budget = do
       forM_ (Map.toList (Map.restrictKeys accounts (Map.keysSet before.unended))) $ \case
         (_, MkJobAccount { state = NotEnded }) -> pure ()
         (job, account@MkJobAccount { state = Ended how }) ->
-          Log.info "Job ended (how, core-hours)"
-            (job, how, inCoreHours (costOf budget.billingPerCpu account))
+          Log.event "Job ended"
+            [ "job"           .= jobNumberText job
+            , "state"         .= how
+            , "coreHoursUsed" .= inCoreHours (costOf budget.billingPerCpu account)
+            ]
       when (after.used /= before.used) $
-        Log.info "Core-hours used, and the budget" (inCoreHours after.used, limitHours)
+        Log.event "Budget"
+          [ "coreHoursUsed"   .= inCoreHours after.used
+          , "coreHoursBudget" .= limitHours
+          ]
       -- Only a job billed for more than the CPUs it asked for does this.
       when (committed after > limitAmount budget.limit && committed after > committed before) $
         Log.warn "Slurm bills jobs for more than they asked for, and the jobs so far can cost \

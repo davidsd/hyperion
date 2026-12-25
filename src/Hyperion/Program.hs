@@ -45,7 +45,7 @@ import Control.Concurrent.Async   (wait, withAsync)
 import Control.Exception          (Exception, IOException, bracketOnError,
                                    handleJust, throwIO, try)
 import Control.Monad              (filterM, void)
-import Data.Aeson                 (FromJSON, ToJSON)
+import Data.Aeson                 (FromJSON, ToJSON, (.=))
 import Data.Binary                (Binary)
 import Data.Binary.Instances.Time ()
 import Data.ByteString            (ByteString)
@@ -172,7 +172,10 @@ findMissingPrograms = filterM (fmap not . canStart)
 
 -- | A program with its arguments, ready to be started.
 data Command = MkCommand
-  { executable           :: OsPath
+  { -- | What does the work, also if a launcher starts it.
+    program              :: OsPath
+    -- | What is started: the program or its launcher.
+  , executable           :: OsPath
   , arguments            :: [OsString]
   , environmentVariables :: Map OsString OsString
     -- | Whether to run the command again when its launcher could not start
@@ -184,7 +187,8 @@ data Command = MkCommand
 -- | The program with the given arguments, as one process, run once.
 command :: Program -> [OsString] -> Command
 command p arguments = MkCommand
-  { executable = p.executable
+  { program = p.executable
+  , executable = p.executable
   , arguments = arguments
   , environmentVariables = p.environmentVariables
   , launchRetry = Nothing
@@ -196,7 +200,8 @@ command p arguments = MkCommand
 -- value is used.
 mpiCommand :: MpiLauncher -> Processes -> Program -> [OsString] -> Command
 mpiCommand launcher processes p arguments = MkCommand
-  { executable = launcher.program.executable
+  { program = p.executable
+  , executable = launcher.program.executable
   , arguments = launcher.arguments <> howMany <> [p.executable] <> arguments
   , environmentVariables = p.environmentVariables <> launcher.program.environmentVariables
   , launchRetry = launcher.launchRetry
@@ -301,8 +306,7 @@ runAttemptsExpecting expected c start = attempt (maybe [] (.waits) c.launchRetry
       case (result, waits) of
         (Left (e :: IOException), _) -> throwIO (NotStarted c e)
         (Right (ExitFailure code, a), _) | code `elem` expected -> do
-          Log.info "Ran (program, exit code, seconds)"
-            (c.executable, code, realToFrac (diffUTCTime ended began) :: Double)
+          logRan code (diffUTCTime ended began)
           pure (ExitFailure code, a)
         (Right (ExitFailure code, _), next : later) | Just code == launchFailedCode -> do
           Log.warn
@@ -312,9 +316,14 @@ runAttemptsExpecting expected c start = attempt (maybe [] (.waits) c.launchRetry
           attempt later
         (Right (ExitFailure code, _), _) -> throwIO (Failed c code)
         (Right (ExitSuccess, a), _) -> do
-          Log.info "Ran (program, seconds)"
-            (c.executable, realToFrac (diffUTCTime ended began) :: Double)
+          logRan 0 (diffUTCTime ended began)
           pure (ExitSuccess, a)
+    logRan :: Int -> NominalDiffTime -> IO ()
+    logRan code duration = Log.event "Ran"
+      [ "program"  .= c.program
+      , "exitCode" .= code
+      , "seconds"  .= duration
+      ]
     launchFailedCode = (.launchFailedCode) <$> c.launchRetry
 
 -- | The process of a command, in this process's environment with the

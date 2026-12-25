@@ -7,26 +7,28 @@ module Hyperion.Main where
 
 import Control.Monad             (unless)
 import Control.Monad.Catch       (SomeException, try)
+import Data.Aeson                ((.=))
 import Data.Maybe                (isJust)
 import GHC.IO.Encoding           (setLocaleEncoding)
 import Hyperion.Cluster          (Cluster, ClusterEnv (..), ProgramInfo (..),
                                   newClusterEnv, runCluster,
                                   runDBWithProgramInfo)
-import Hyperion.Command          (Worker (..), workerOpts)
+import Hyperion.Command          (Worker (..), debugLogArg, workerOpts)
 import Hyperion.Config           (HyperionConfig (..),
                                   HyperionStaticConfig (..))
 import Hyperion.Database         qualified as DB
 import Hyperion.Log              qualified as Log
 import Hyperion.OsPath           ((<.>))
+import Hyperion.OsString         (toString)
 import Hyperion.Remote           (runProcessLocalWithRT)
 import Hyperion.Server           (newServerState, withHyperionServer)
 import Hyperion.Slurm.Budget     (BudgetLimit, budgetLimit, inCoreHours,
                                   limitAmount, withBudget, zeroBudget)
-import Hyperion.Util             (logMemoryUsage)
+import Hyperion.Util             (getMemoryFields)
 import Hyperion.Worker           (WorkerEnd (..), initWorkerRemoteTable,
                                   runWorker, serviceNodeId)
+import Network.BSD               (getHostName)
 import Options.Applicative
-import System.Console.Concurrent (withConcurrentOutput)
 import System.Directory.OsPath   (removeFile)
 import System.Environment        (getEnvironment)
 import System.Exit               (exitFailure)
@@ -40,9 +42,10 @@ import Text.Read                 (readMaybe)
 -- the type for program-specific options.  In practice we want @a@ to
 -- be an instance of 'Show'
 data HyperionOpts a =
-    HyperionMaster BudgetLimit a
+    HyperionMaster Log.Level BudgetLimit a
                           -- ^ Constructor for the case of a master
-                          -- process, holds the limit on the cost of
+                          -- process, holds the lowest level that it and
+                          -- its workers log, the limit on the cost of
                           -- the jobs it submits and program-specific
                           -- options
   | HyperionWorker Worker -- ^ Constructor for the case of a worker
@@ -62,10 +65,15 @@ hyperionOpts programOpts = subparser $ mconcat
     info (helper <*> (HyperionWorker <$> workerOpts)) $
     progDesc "Run a worker process. Usually this is run automatically."
   , command "master" $
-    info (helper <*> (HyperionMaster <$> limit <*> programOpts)) $
+    info (helper <*> (HyperionMaster <$> logThreshold <*> limit <*> programOpts)) $
     progDesc "Run a master process"
   ]
   where
+    logThreshold = flag Log.Info Log.Debug $
+      long (toString debugLogArg)
+      <> help "Also log what is only of use when looking for a fault, such as each request to \
+              \a service and each worker's environment, here and in every worker. The logs \
+              \become about ten times larger."
     limit = option (eitherReader readLimit) $
       long "core-hours" <> metavar "NUMBER" <> value zeroBudget
       <> help "The budget for the Slurm jobs this program submits, in core-hours. The \
@@ -130,23 +138,29 @@ hyperionMain
   -> HyperionStaticConfig
   -> (a -> Cluster ())
   -> IO ()
-hyperionMain programOpts mkHyperionConfig hyperionStaticConfig clusterProgram = withUtf8 $ withConcurrentOutput $
+hyperionMain programOpts mkHyperionConfig hyperionStaticConfig clusterProgram = withUtf8 $
   execParser (opts programOpts) >>= \case
   HyperionWorker worker -> do
+    Log.setThreshold worker.workerLogThreshold
     Log.redirectToFile worker.workerLogFile
-    Log.info "Starting service" worker.workerService
-    Log.info "Environment" =<< getEnvironment
+    Log.debug "Starting service" worker.workerService
+    Log.debug "Environment" =<< getEnvironment
     let masterNodeId = serviceNodeId worker.workerService
     end <- runProcessLocalWithRT (hostNameStrategy hyperionStaticConfig)
       (initWorkerRemoteTable hyperionStaticConfig (Just masterNodeId))
       (runWorker worker.workerService)
-    logMemoryUsage
+    memoryFields <- getMemoryFields
+    let reason = case end of
+          ToldToShutDown -> "told to shut down"
+          MasterGone why -> "the master is gone: " <> Log.showText why
+    Log.event "Worker ended" (("reason" .= reason) : memoryFields)
     case end of
       ToldToShutDown -> pure ()
       -- A job that abandoned its computation is not to stand as
       -- completed in Slurm's records.
       MasterGone _   -> exitFailure
-  HyperionMaster limit args -> withBudget limit $ \budget -> do
+  HyperionMaster logThreshold limit args -> withBudget limit $ \budget -> do
+    Log.setThreshold logThreshold
     let hyperionConfig = mkHyperionConfig args
 
     -- If we recieve a SIGTERM or SIGINT signal, log it once and
@@ -170,11 +184,11 @@ hyperionMain programOpts mkHyperionConfig hyperionStaticConfig clusterProgram = 
       let logMasterInfo = do
             Log.info "Program id" programInfo.programId
             Log.info "Process id" pid
+            Log.info "Host" =<< getHostName
             Log.info "Program arguments" args
             Log.info "Using database" programInfo.programDatabase
             Log.info "Running server on port" serverPort
             Log.info "Budget for Slurm jobs, in core-hours" (inCoreHours (limitAmount limit))
-      Log.rawText "--------------------------------------------------------------------------------\n"
       logMasterInfo
       Log.info "Logging to" masterLogFile
       Log.flush
@@ -187,4 +201,4 @@ hyperionMain programOpts mkHyperionConfig hyperionStaticConfig clusterProgram = 
           unless (isJust (hyperionCommand hyperionConfig)) $
             removeFile hyperionExecutable
           Log.info "Finished" programInfo.programId
-    logMemoryUsage
+    getMemoryFields >>= Log.event "Master ended"

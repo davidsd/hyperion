@@ -160,7 +160,7 @@ runProcessLocalWithRT_ strategy rtable process = do
     Left e -> Log.throw e
     Right t -> do
       node <- Node.newLocalNode t rtable
-      Log.info "Running on node" (Node.localNodeId node)
+      Log.debug "Running on node" (Node.localNodeId node)
       Node.runProcess node process
   where
     -- With keep-alive, a connection whose other end has gone without
