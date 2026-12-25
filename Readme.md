@@ -73,6 +73,35 @@ by default on Linux.
 A job that is still in the queue when its master ends stays there.
 When it starts, it tries to connect for 50 seconds and then ends.
 
+External programs
+-----------------
+
+`Hyperion.Program` is the one way to start a program that is not part
+of the Haskell code.
+
+- A `Program` is what a site says about it: the absolute path of its
+  executable, and the environment variables it needs. It is started
+  with the environment of the job plus those variables; a variable
+  named there replaces the job's. Nothing else is done before it runs:
+  no script, no module is loaded. A program finds its libraries by the
+  paths recorded in it when it was built.
+- An `MpiLauncher` is the program that starts others on the tasks of a
+  job (`srun`, `mpirun`), with its own fixed arguments and its options
+  for a number of processes. `Processes` says how many it starts: one
+  on every task (`OnePerTask`), a number on each node (`PerNode`), or
+  one in all (`Single`). A site whose
+  launcher sometimes fails gives it `retryWaits`: a program started by
+  it that ends in failure is run again after each wait in turn. This
+  does not tell a launcher that failed from a program that failed, so
+  such a program must be safe to run again.
+- `command` and `mpiCommand` make a `Command` from a program and its
+  arguments, `mpiCommand` also from the number of processes. `run`, `runWritingTo` and `runReadingOutput` run one to its
+  end, write to the log what is run and how long it took, and throw a
+  `ProgramError` if it cannot be started or ends in failure.
+- `findMissingPrograms` says which programs of a list cannot be started.
+  Call it on the site's programs at the start of `main`, so that a
+  wrong path is found before a job is submitted.
+
 A worker that is lost
 ---------------------
 

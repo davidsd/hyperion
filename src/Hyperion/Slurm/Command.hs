@@ -5,8 +5,8 @@
 -- | Running one of Slurm's commands and reading what it prints.
 module Hyperion.Slurm.Command
   ( CommandFailure (..)
-  , readCommand
-  , readCommandWithin
+  , runSlurmCommand
+  , runSlurmCommandWithin
   ) where
 
 import Control.Exception (IOException, try)
@@ -27,8 +27,8 @@ data CommandFailure
 
 -- | What the command prints when run with the given arguments. A
 -- command that has not ended after 'secondsToAnswer' is stopped.
-readCommand :: FilePath -> [String] -> IO (Either CommandFailure String)
-readCommand = readCommandWithin secondsToAnswer
+runSlurmCommand :: FilePath -> [String] -> IO (Either CommandFailure String)
+runSlurmCommand = runSlurmCommandWithin secondsToAnswer
 
 -- | Slurm's commands answer in a second or so, and in tens of seconds
 -- when its daemons are busy. One that hangs must not stop its caller
@@ -36,10 +36,10 @@ readCommand = readCommandWithin secondsToAnswer
 secondsToAnswer :: Int
 secondsToAnswer = 60
 
--- | 'readCommand' with the given number of seconds for the command to
+-- | 'runSlurmCommand' with the given number of seconds for the command to
 -- end in.
-readCommandWithin :: Int -> FilePath -> [String] -> IO (Either CommandFailure String)
-readCommandWithin seconds command args =
+runSlurmCommandWithin :: Int -> FilePath -> [String] -> IO (Either CommandFailure String)
+runSlurmCommandWithin seconds command args =
   try (timeout (seconds * 1000 * 1000) (readProcessWithExitCode command args "")) >>= \case
     Left e                                      -> pure (Left (NotRun e))
     Right Nothing                               -> pure (Left (NoAnswerWithin seconds))

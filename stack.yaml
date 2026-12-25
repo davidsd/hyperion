@@ -2,6 +2,9 @@ flags: {}
 packages:
 - '.'
 resolver: github:pkravchuk/hyperionage:snapshots/hyp-3.0.0.yaml
+extra-deps:
+- git: https://github.com/davidsd/hyperion-static-plugin
+  commit: 3541d37618e5c3248a3c2552fe14f56590a066fc
 build:
   haddock-arguments:
     haddock-args:

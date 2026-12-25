@@ -89,7 +89,8 @@ import Hyperion.Slurm.BillingWeights (BillingPerCpu, billingPerCpuIn,
                                       readBillingPerCpu, unweighted)
 import Hyperion.Slurm.JobId          (JobNumber)
 import Hyperion.Slurm.Sacct          (JobAccount (..), JobState (..),
-                                      SacctError, sacctAnswers, sacctJobs)
+                                      SacctError, checkSacctAnswers,
+                                      getJobAccounts)
 import Hyperion.Slurm.Sbatch         (SbatchOptions (..))
 
 -- | An amount of what a budget counts: what Slurm bills for one CPU,
@@ -143,13 +144,13 @@ jobSize opts = MkJobSize
   }
 
 -- | What a job costs if it runs to its time limit.
-atTimeLimit :: JobSize -> CoreSeconds
-atTimeLimit job = forSeconds job.cores job.timeLimit
+costAtTimeLimit :: JobSize -> CoreSeconds
+costAtTimeLimit job = costOfCores job.cores job.timeLimit
 
 -- | The cost of the given number of cores for the given time, to the
 -- whole core-second above.
-forSeconds :: Rational -> Integer -> CoreSeconds
-forSeconds cores seconds = MkCoreSeconds (ceiling (cores * fromInteger seconds))
+costOfCores :: Rational -> Integer -> CoreSeconds
+costOfCores cores seconds = MkCoreSeconds (ceiling (cores * fromInteger seconds))
 
 -- | The jobs of a program so far.
 data Ledger = MkLedger
@@ -169,7 +170,7 @@ emptyLedger = MkLedger { used = 0, submitting = 0, unended = Map.empty }
 -- | The cost of the jobs that have ended, plus that of every other job
 -- at its time limit.
 committed :: Ledger -> CoreSeconds
-committed ledger = ledger.used + ledger.submitting + sum (fmap atTimeLimit ledger.unended)
+committed ledger = ledger.used + ledger.submitting + sum (fmap costAtTimeLimit ledger.unended)
 
 data Admission
   = -- | The job fits.
@@ -241,7 +242,7 @@ withBudgetEvery interval limit body = do
   -- no Slurm.
   billingPerCpu <- if limitAmount limit == 0
     then pure unweighted
-    else sacctAnswers >> readBillingPerCpu
+    else checkSacctAnswers >> readBillingPerCpu
   budget <- newBudget limit billingPerCpu
   withAsync (accountRepeatedly interval budget) $ \accounting -> do
     -- An exception there is a bug, and it ends the program, for the
@@ -286,7 +287,7 @@ accountOnce budget = do
   case NonEmpty.nonEmpty asked of
     Nothing -> pure Set.empty
     Just jobs -> do
-      accounts <- sacctJobs jobs
+      accounts <- getJobAccounts jobs
       (before, after) <- atomically $ do
         before <- readTVar budget.ledger
         let after = Map.foldlWithKey'
@@ -318,7 +319,7 @@ billedCores billingPerCpu account =
 
 -- | What a job that has ended cost.
 costOf :: BillingPerCpu -> JobAccount -> CoreSeconds
-costOf billingPerCpu account = forSeconds (billedCores billingPerCpu account) account.elapsed
+costOf billingPerCpu account = costOfCores (billedCores billingPerCpu account) account.elapsed
 
 -- | The ledger after the accounting's word on one of its unended jobs.
 -- A job that is not among them is left alone.
@@ -352,7 +353,7 @@ submitWithin budget size submit = mask $ \restore -> do
     (doneSubmitting ledger) { unended = Map.insert job size ledger.unended }
   pure job
   where
-    cost = atTimeLimit size
+    cost = costAtTimeLimit size
     doneSubmitting ledger = ledger { submitting = ledger.submitting - cost }
 
     reserve :: (forall b . IO b -> IO b) -> Bool -> IO ()

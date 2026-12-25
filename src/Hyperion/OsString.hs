@@ -11,7 +11,10 @@ module Hyperion.OsString
   , fromString
   ) where
 
-import Data.Aeson                     (FromJSON (..), ToJSON (..))
+import Data.Aeson                     (FromJSON (..), FromJSONKey (..),
+                                       FromJSONKeyFunction (..), ToJSON (..),
+                                       ToJSONKey (..))
+import Data.Aeson.Types               (toJSONKeyText)
 import Data.Attoparsec.ByteString     (parseOnly)
 import Data.Binary                    (Binary (..))
 import Data.BinaryHash                (hashUntypedBase64SafeByteString)
@@ -58,6 +61,12 @@ instance ToText OsString where
 
 fromText :: Text -> OsString
 fromText = unsafeEncodeUtf . Text.unpack
+
+instance ToJSONKey OsString where
+  toJSONKey = toJSONKeyText toText
+
+instance FromJSONKey OsString where
+  fromJSONKey = FromJSONKeyText fromText
 
 instance IsString OsString where
   fromString = unsafeEncodeUtf

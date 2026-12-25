@@ -12,8 +12,8 @@ module Hyperion.Slurm.Sacct
   ( JobAccount (..)
   , JobState (..)
   , SacctError (..)
-  , sacctJobs
-  , sacctAnswers
+  , getJobAccounts
+  , checkSacctAnswers
   , parseJobAccounts
   ) where
 
@@ -29,7 +29,7 @@ import Data.Map.Strict        (Map)
 import Data.Map.Strict        qualified as Map
 import Data.Text              (Text)
 import Data.Text              qualified as T
-import Hyperion.Slurm.Command (CommandFailure, readCommand)
+import Hyperion.Slurm.Command (CommandFailure, runSlurmCommand)
 import Hyperion.Slurm.JobId   (JobNumber (..), jobNumberText)
 
 -- | Whether a job has ended.
@@ -69,8 +69,8 @@ data SacctError
 -- | The accounts of the given jobs. A job that the accounting does not
 -- have (it lags a submission by a few seconds) is not in the result.
 -- Throws 'SacctError'.
-sacctJobs :: NonEmpty JobNumber -> IO (Map JobNumber JobAccount)
-sacctJobs jobs = readCommand "sacct" args >>= \case
+getJobAccounts :: NonEmpty JobNumber -> IO (Map JobNumber JobAccount)
+getJobAccounts jobs = runSlurmCommand "sacct" args >>= \case
   Left failure -> throwIO (SacctFailed failure)
   Right out    -> either throwIO pure (parseJobAccounts (T.pack out))
   where
@@ -85,8 +85,8 @@ sacctJobs jobs = readCommand "sacct" args >>= \case
 -- | Throws 'SacctError' unless Slurm's accounting can be asked. A
 -- program whose jobs are counted by the accounting calls this before it
 -- submits one.
-sacctAnswers :: IO ()
-sacctAnswers = readCommand "sacct" args >>= \case
+checkSacctAnswers :: IO ()
+checkSacctAnswers = runSlurmCommand "sacct" args >>= \case
   Left failure -> throwIO (SacctFailed failure)
   Right _      -> pure ()
   where

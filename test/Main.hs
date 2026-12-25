@@ -22,6 +22,9 @@ import Control.Monad                              (forever)
 import Control.Monad.Catch                        qualified as Catch
 import Control.Monad.IO.Class                     (liftIO)
 import Control.Monad.Reader                       (ReaderT, ask, runReaderT)
+import Data.Aeson                                 qualified as Aeson
+import Data.Binary                                qualified as Binary
+import Data.ByteString                            qualified as ByteString
 import Data.IORef                                 (newIORef, readIORef,
                                                    writeIORef)
 import Data.List                                  (isInfixOf)
@@ -45,6 +48,12 @@ import Hyperion.Main                              (HyperionOpts (..),
 import Hyperion.OsPath                            (OsPath)
 import Hyperion.OsString                          (OsString, fromString,
                                                    toString)
+import Hyperion.Program                           (Command (..),
+                                                   LaunchRetry (..),
+                                                   MpiLauncher (..),
+                                                   Processes (..), Program (..),
+                                                   ProgramError (..))
+import Hyperion.Program                           qualified as Program
 import Hyperion.ProgramId                         (ProgramId (..))
 import Hyperion.Remote                            (defaultHostNameStrategy,
                                                    runProcessLocal)
@@ -66,7 +75,7 @@ import Hyperion.Slurm.Budget                      (Admission (..), Budget,
                                                    readLedger, submitWithin,
                                                    withBudgetEvery)
 import Hyperion.Slurm.Command                     (CommandFailure (..),
-                                                   readCommandWithin)
+                                                   runSlurmCommandWithin)
 import Hyperion.Slurm.Environment                 (JobPeriod (..),
                                                    jobPeriodFrom)
 import Hyperion.Slurm.JobId                       (JobId (..), JobNumber (..))
@@ -87,7 +96,6 @@ import Hyperion.Worker                            (Service (..), WorkerEnd (..),
                                                    emptyOnServiceExit,
                                                    emptyStoreCancelAction,
                                                    runWorker, withWorker)
-import Hyperion.WorkerCpuPool                     (WorkerAddr (..), newPool)
 import Hyperion.WorkerCommand                     (defaultWorkerCommand,
                                                    wrapWorkerCommand)
 import Hyperion.WorkerCpuPool                     (WorkerAddr (..), newPool)
@@ -97,13 +105,16 @@ import Network.Transport.TCP                      qualified as NT
 import Options.Applicative                        (ParserResult (..),
                                                    defaultPrefs, execParserPure,
                                                    info)
-import System.Directory                           (doesFileExist,
+import System.Directory                           (doesDirectoryExist,
+                                                   doesFileExist,
                                                    getPermissions,
                                                    setOwnerExecutable,
                                                    setPermissions)
 import System.Environment                         (getEnv, setEnv)
+import System.Exit                                (ExitCode (..))
 import System.FilePath                            ((</>))
-import System.IO                                  (readFile')
+import System.IO                                  (IOMode (..), hPutStrLn,
+                                                   readFile', withFile)
 import System.IO.Temp                             (withSystemTempDirectory)
 import System.Process                             (readProcess)
 import System.Timeout                             (timeout)
@@ -183,12 +194,13 @@ withPath path go = do
   bracket_ (setEnv "PATH" path) (setEnv "PATH" oldPath) go
 
 -- | Runs the action with a fake @sbatch@ first on @PATH@. The fake writes its
--- arguments, one per line, to @args@ and its stdin to @script@ in the given
--- directory.
+-- arguments, one per line, to @args@, its stdin to @script@, and some of its
+-- environment to @environment@ in the given directory.
 withFakeSbatch :: FilePath -> IO a -> IO a
 withFakeSbatch dir go = do
   writeScript (dir </> "sbatch")
     [ "printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/args\""
+    , "env | grep '^SLURM_\\|^HYPERION_TEST_INHERITED' | sort > \"$(dirname \"$0\")/environment\""
     , "cat > \"$(dirname \"$0\")/script\""
     , "echo 'Submitted batch job 42'"
     ]
@@ -407,6 +419,14 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
             , "--no-requeue" ]
           printed <- readProcess "sh" [dir </> "script"] ""
           lines printed @?= ["pre", "amble"] ++ map toString trickyArgs
+    , testCase "does not pass on the variables of the job that the caller runs in" $
+        withTestDir $ \dir -> withFakeSbatch dir $ do
+          _ <- sbatchCommand defaultSbatchOptions "true" []
+            `withVariable` ("SLURM_CPU_BIND", "quiet,mask_cpu:0x1")
+            `withVariable` ("SLURM_CONF", "/etc/slurm/slurm.conf")
+            `withVariable` ("HYPERION_TEST_INHERITED", "inherited")
+          environment <- readFile' (dir </> "environment")
+          environment @?= "HYPERION_TEST_INHERITED=inherited\nSLURM_CONF=/etc/slurm/slurm.conf\n"
     , testCase "the command line gives the nodes to exclude, and the size that the budget counts" $
         case execParserPure defaultPrefs (info sBatchOptionsParser mempty)
                ["--exclude", "exp-10-34", "--nodes", "2", "--ntasks-per-node", "3", "--time", "00:01:30"] of
@@ -490,10 +510,10 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
     [ testCase "that does not end is stopped, and reported" $
         withTestDir $ \dir -> do
           writeScript (dir </> "hangs") ["exec sleep 20"]
-          outcome <- readCommandWithin 1 (dir </> "hangs") []
+          outcome <- runSlurmCommandWithin 1 (dir </> "hangs") []
           outcome @?= Left (NoAnswerWithin 1)
     , testCase "that cannot be started is reported" $ do
-        outcome <- readCommandWithin 1 "/nowhere/sacct" []
+        outcome <- runSlurmCommandWithin 1 "/nowhere/sacct" []
         case outcome of
           Left (NotRun _) -> pure ()
           _               -> assertFailure ("expected NotRun, got " <> show outcome)
@@ -544,6 +564,8 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
           Right weights -> map (billingPerCpuIn weights) ["shared", "preempt", "gpu", "main", "other"]
             @?= [3600, 2880, 360, 1, 1]
           Left e -> assertFailure (show e)
+    , testCase "a job that waits for any of several partitions gets the smallest of their weights" $
+        fmap (`billingPerCpuIn` "shared,preempt") (parseBillingPerCpu expansePartitions) @?= Right 2880
     , testCase "a partition that bills nothing for a CPU counts by Slurm's figure as it is" $
         fmap (`billingPerCpuIn` "gpu") (parseBillingPerCpu "PartitionName=gpu TRESBillingWeights=gres/gpu=3600,cpu=0\n")
           @?= Right 1
@@ -731,12 +753,12 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
     [ testCase "names the job, counts it, and leaves it alone when its worker was used without error" $
         withTestDir $ \dir -> withFakeSbatch dir $ withFakeScancel dir $ do
           budget <- budgetOf 100
-          launcher <- testLauncher budget defaultSbatchOptions { jobName = Just "lab:island" }
+          launcher <- testLauncher budget defaultSbatchOptions { jobName = Just "group:run" }
           job <- launchWorker launcher pure
           sbatchArgs <- lines <$> readFile' (dir </> "args")
           cancelled <- cancelledIn dir
           ledger <- readLedger budget
-          (job, take 2 sbatchArgs, cancelled) @?= (JobId "42", ["--job-name", "lab:island-prog-svc"], Nothing)
+          (job, take 2 sbatchArgs, cancelled) @?= (JobId "42", ["--job-name", "group:run-prog-svc"], Nothing)
           -- The default options: 1 CPU for 24 hours.
           ledger @?= emptyLedger
             { unended = Map.singleton (MkJobNumber "42") MkJobSize { cores = 1, timeLimit = 86400 } }
@@ -815,6 +837,178 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
         let onAnyNode = defaultPoolLauncher pool (Map.singleton (LocalHost "node") onNode) 1
         onAnyNode.connectionTimeout @?= Just timeForJobWorkerToConnect
     ]
+  , testGroup "an external program"
+    [ testCase "is started by the launcher, after the launcher's own arguments" $
+        Program.mpiCommand mpirun OnePerTask tool ["--size", "512"] @?= MkCommand
+          { executable = "/opt/mpi/bin/mpirun"
+          , arguments = ["--bind-to", "none", "/opt/tool/bin/tool", "--size", "512"]
+          , environmentVariables = Map.fromList
+              [("A", "of the program"), ("B", "of the launcher"), ("C", "of the program")]
+          , launchRetry = Just MkLaunchRetry { launchFailedCode = 5, waits = [60, 120] }
+          }
+    , testCase "is started as a number of processes on each node in the launcher's words" $
+        (Program.mpiCommand mpirun (PerNode 16) tool ["--size", "512"]).arguments
+          @?= ["--bind-to", "none", "--npernode", "16", "/opt/tool/bin/tool", "--size", "512"]
+    , testCase "is started as one process in the launcher's words" $
+        (Program.mpiCommand mpirun Single tool ["--size", "512"]).arguments
+          @?= ["--bind-to", "none", "-n", "1", "/opt/tool/bin/tool", "--size", "512"]
+    , testCase "by itself is the program and its arguments" $
+        Program.command tool ["--size", "512"] @?= MkCommand
+          { executable = "/opt/tool/bin/tool"
+          , arguments = ["--size", "512"]
+          , environmentVariables = Map.fromList [("A", "of the program"), ("C", "of the program")]
+          , launchRetry = Nothing
+          }
+    , testCase "gets its variables in addition to the environment it is started in" $ do
+        setEnv "HYPERION_TEST_INHERITED" "inherited"
+        setEnv "HYPERION_TEST_REPLACED" "inherited"
+        out <- Program.runReadingOutput
+          (Program.command shWithVariables
+            ["-c", "echo $HYPERION_TEST_INHERITED $HYPERION_TEST_OWN $HYPERION_TEST_REPLACED"])
+          ""
+        out @?= "inherited own own\n"
+    , testCase "gets a variable that is not text as it is" $ do
+        -- How GHC holds the byte E9, which is not UTF-8 by itself.
+        out <- Program.runReadingOutput
+          (Program.command shWithVariables ["-c", "printf %s \"$HYPERION_TEST_BYTES\""]) ""
+          `withVariable` ("HYPERION_TEST_BYTES", "caf\xDCE9")
+        out @?= ByteString.pack [0x63, 0x61, 0x66, 0xE9]
+    , testCase "is stopped when its caller is" $
+        withTestDir $ \dir -> do
+          let waiting = Program.command sh
+                ["-c", "echo $$ > \"$0\"; exec sleep 600", fromString (dir </> "pid")]
+          stopped <- timeout 1000000 (Program.run waiting)
+          stopped @?= Nothing
+          pid <- takeWhile (/= '\n') <$> readFile' (dir </> "pid")
+          -- It is told to end, and that takes a moment.
+          let gone tries = do
+                running <- doesDirectoryExist ("/proc" </> pid)
+                if running && tries > (0 :: Int)
+                  then threadDelay 100000 >> gone (tries - 1)
+                  else pure (not running)
+          ended <- gone 50
+          ended @?= True
+    , testCase "without variables gets the environment it is started in" $ do
+        setEnv "HYPERION_TEST_INHERITED" "inherited"
+        out <- Program.runReadingOutput (Program.command sh ["-c", "echo $HYPERION_TEST_INHERITED"]) ""
+        out @?= "inherited\n"
+    , testCase "is run to its end, with arguments as they are given" $
+        withTestDir $ \dir -> do
+          printArgs <- writePrintArgs dir
+          Program.run (Program.command sh
+            ["-c", "\"$0\" \"$@\" > \"$OUT\"", fromString printArgs, "a b", "$c", ""])
+            `withVariable` ("OUT", dir </> "out")
+          out <- readFile' (dir </> "out")
+          out @?= "a b\n$c\n\n"
+    , testCase "that ends with a failure is reported with its exit code" $ do
+        let failing = Program.command sh ["-c", "exit 3"]
+        outcome <- try (Program.run failing)
+        outcome @?= Left (Failed failing 3)
+    , testCase "that its launcher cannot start is tried again after each wait, until it starts" $
+        withTestDir $ \dir -> do
+          let launcher = succeedingAtRun 3 (dir </> "runs") [0.01, 0.01, 0.01]
+          out <- Program.runReadingOutput
+            (Program.mpiCommand launcher OnePerTask (Program.program "/bin/echo") ["done"]) ""
+          out @?= "done\n"
+          runs <- readFile' (dir </> "runs")
+          runs @?= "3\n"
+    , testCase "that its launcher cannot start after the last wait is reported" $
+        withTestDir $ \dir -> do
+          let failing = Program.mpiCommand (succeedingAtRun 4 (dir </> "runs") [0.01, 0.01])
+                OnePerTask (Program.program "/bin/echo") []
+          outcome <- try (Program.run failing)
+          outcome @?= Left (Failed failing 5)
+          runs <- readFile' (dir </> "runs")
+          runs @?= "3\n"
+    , testCase "that its launcher started is not run again when it fails" $
+        withTestDir $ \dir -> do
+          let failing = Program.mpiCommand (succeedingAtRun 1 (dir </> "runs") [0.01, 0.01])
+                OnePerTask sh ["-c", "exit 1"]
+          outcome <- try (Program.run failing)
+          outcome @?= Left (Failed failing 1)
+          runs <- readFile' (dir </> "runs")
+          runs @?= "1\n"
+    , testCase "started by srun is tried again when Slurm refuses, and not when it fails" $
+        withTestDir $ \dir -> do
+          -- Stands in for srun: Slurm refuses the first time, and then the
+          -- program is started.
+          let srun = fromString (dir </> "srun")
+              launcher = Program.srunLauncher (Program.program srun) [] [0.01, 0.01]
+              failing = Program.mpiCommand launcher OnePerTask sh ["-c", "exit 1"]
+          writeScript (dir </> "srun")
+            [ "echo run >> '" <> dir </> "runs" <> "'"
+            , "[ $(wc -l < '" <> dir </> "runs" <> "') -ge 2 ] || exit ${SLURM_EXIT_ERROR:-1}"
+            , "exec \"$@\""
+            ]
+          outcome <- try (Program.run failing)
+          outcome @?= Left (Failed failing 1)
+          runs <- readFile' (dir </> "runs")
+          runs @?= "run\nrun\n"
+    , testCase "that ends with an exit code its caller expects is not run again, and the code is returned" $
+        withTestDir $ \dir -> do
+          let asking = Program.mpiCommand (succeedingAtRun 4 (dir </> "runs") [0.01, 0.01])
+                OnePerTask (Program.program "/bin/echo") []
+          exit <- Program.runExpecting [5] asking
+          exit @?= ExitFailure 5
+          runs <- readFile' (dir </> "runs")
+          runs @?= "1\n"
+    , testCase "that ends with another exit code than its caller expects fails as usual" $ do
+        let failing = Program.command sh ["-c", "exit 3"]
+        outcome <- try (Program.runExpecting [5] failing)
+        outcome @?= Left (Failed failing 3)
+    , testCase "that succeeds where its caller expects an exit code has succeeded" $ do
+        exit <- Program.runExpecting [5] (Program.command sh ["-c", "exit 0"])
+        exit @?= ExitSuccess
+    , testCase "that cannot be started is not tried again" $ do
+        let nowhere = MkMpiLauncher
+              { program = Program.program "/nowhere/launcher"
+              , arguments = []
+              , perNodeOption = "--npernode"
+              , totalOption = "-n"
+              , launchRetry = Just MkLaunchRetry { launchFailedCode = 5, waits = [3600] }
+              }
+        -- If it were tried again, the test would fail by its time limit.
+        outcome <- try (Program.run (Program.mpiCommand nowhere OnePerTask sh []))
+        case outcome of
+          Left (NotStarted _ _) -> pure ()
+          _ -> assertFailure ("expected NotStarted, got " <> show outcome)
+    , testCase "that cannot be started is reported" $ do
+        outcome <- try (Program.run (Program.command (Program.program "/nowhere/tool") []))
+        case outcome of
+          Left (NotStarted _ _) -> pure ()
+          _ -> assertFailure ("expected NotStarted, got " <> show outcome)
+    , testCase "writes what it prints, errors included, to a handle that stays open" $
+        withTestDir $ \dir -> do
+          withFile (dir </> "log") WriteMode $ \h -> do
+            Program.runWritingTo h (Program.command sh ["-c", "echo printed; echo an error >&2"])
+            hPutStrLn h "written afterwards"
+          out <- readFile' (dir </> "log")
+          out @?= "printed\nan error\nwritten afterwards\n"
+    , testCase "is given its input, and what it prints is returned" $ do
+        out <- Program.runReadingOutput (Program.command (Program.program "/bin/cat") []) "two\nlines\n"
+        out @?= "two\nlines\n"
+    , testCase "may end without reading its input" $ do
+        out <- Program.runReadingOutput (Program.command sh ["-c", "echo done"])
+          (ByteString.replicate 10000000 120)
+        out @?= "done\n"
+    , testCase "whose output is read is reported when it fails" $ do
+        let failing = Program.command sh ["-c", "echo partial; exit 4"]
+        outcome <- try (Program.runReadingOutput failing "")
+        outcome @?= Left (Failed failing 4)
+    , testCase "is missing if its path is not absolute or no file there can be executed" $
+        withTestDir $ \dir -> do
+          writeFile (dir </> "not executable") ""
+          let candidates = map Program.program
+                [ "/bin/sh", "sh", "/nowhere/tool", fromString (dir </> "not executable")
+                , fromString dir ]
+          missing <- Program.findMissingPrograms candidates
+          missing @?= drop 1 candidates
+    , testCase "is the same after it is written and read back" $ do
+        Aeson.decode (Aeson.encode shWithVariables) @?= Just shWithVariables
+        Aeson.encode (Map.fromList [("NAME" :: OsString, 1 :: Int)]) @?= "{\"NAME\":1}"
+        Binary.decode (Binary.encode shWithVariables) @?= shWithVariables
+        Aeson.decode (Aeson.encode mpirun) @?= Just mpirun
+    ]
   , testGroup "worker commands"
     [ testCase "defaultWorkerCommand runs the executable itself" $
         defaultWorkerCommand command @?= command
@@ -825,6 +1019,46 @@ main = defaultMain $ localOption aHangFails $ dependentTestGroup "hyperion" AllF
   ]
   where
     command = ("/bin/bfss-exe", ["worker", "--logFile", "w.log"])
+    sh = Program.program "/bin/sh"
+    shWithVariables = MkProgram
+      { executable = "/bin/sh"
+      , environmentVariables = Map.fromList
+          [("HYPERION_TEST_OWN", "own"), ("HYPERION_TEST_REPLACED", "own")]
+      }
+    tool = MkProgram
+      { executable = "/opt/tool/bin/tool"
+      , environmentVariables = Map.fromList [("A", "of the program"), ("C", "of the program")]
+      }
+    mpirun = MkMpiLauncher
+      { program = MkProgram
+          { executable = "/opt/mpi/bin/mpirun"
+          , environmentVariables = Map.fromList [("A", "of the launcher"), ("B", "of the launcher")]
+          }
+      , arguments = ["--bind-to", "none"]
+      , perNodeOption = "--npernode"
+      , totalOption = "-n"
+      , launchRetry = Just MkLaunchRetry { launchFailedCode = 5, waits = [60, 120] }
+      }
+    -- A launcher that counts its runs in the file, fails with exit code 5
+    -- before the given run, and from then on starts the program.
+    succeedingAtRun n file waits = MkMpiLauncher
+      { program = MkProgram
+          { executable = "/bin/sh"
+          , environmentVariables = Map.fromList
+              [("RUNS", fromString file), ("SUCCEED_AT", fromString (show (n :: Int)))]
+          }
+      , arguments =
+          [ "-c"
+          , "n=$(($(cat \"$RUNS\" 2>/dev/null || echo 0) + 1)); echo $n > \"$RUNS\"; \
+            \[ $n -ge $SUCCEED_AT ] || exit 5; exec \"$@\""
+          , "sh"
+          ]
+      , perNodeOption = "--npernode"
+      , totalOption = "-n"
+      , launchRetry = Just MkLaunchRetry { launchFailedCode = 5, waits = waits }
+      }
+    -- Runs the action with the variable set in this process.
+    go `withVariable` (name, value) = setEnv name value >> go
     -- The fifteen states of @man sacct@, "JOB STATE CODES" (Slurm 23.11).
     statesNotEnded = ["PENDING", "RUNNING", "SUSPENDED", "REQUEUED", "RESIZING"]
     statesEnded =

@@ -27,7 +27,7 @@ import Data.Map.Strict        (Map)
 import Data.Map.Strict        qualified as Map
 import Data.Text              (Text)
 import Data.Text              qualified as T
-import Hyperion.Slurm.Command (CommandFailure, readCommand)
+import Hyperion.Slurm.Command (CommandFailure, runSlurmCommand)
 
 -- | For each partition that weights its billing figure, what it bills
 -- for one CPU: a positive number.
@@ -42,8 +42,13 @@ unweighted = MkBillingPerCpu Map.empty
 -- a partition without weights, where the figure is the number of CPUs,
 -- and also for one that is not known or bills nothing for a CPU: a job
 -- there counts by Slurm's figure as it is.
+--
+-- A job that waits for the first of several partitions has them all as
+-- its partition, separated by commas. It gets the smallest of their
+-- weights, so that it is not counted too low.
 billingPerCpuIn :: BillingPerCpu -> Text -> Rational
-billingPerCpuIn (MkBillingPerCpu weights) partition = Map.findWithDefault 1 partition weights
+billingPerCpuIn (MkBillingPerCpu weights) partitions =
+  minimum [ Map.findWithDefault 1 partition weights | partition <- T.splitOn "," partitions ]
 
 data ScontrolError
   = -- | @scontrol@ could not be run, failed, or did not end.
@@ -54,10 +59,10 @@ data ScontrolError
   deriving stock (Eq, Show)
   deriving anyclass (Exception)
 
--- | Asks Slurm for the weights of every partition. Throws
--- 'ScontrolError'.
+-- | Asks Slurm for the weights of every partition, hidden ones included.
+-- Throws 'ScontrolError'.
 readBillingPerCpu :: IO BillingPerCpu
-readBillingPerCpu = readCommand "scontrol" ["show", "partition", "--oneliner"] >>= \case
+readBillingPerCpu = runSlurmCommand "scontrol" ["--all", "show", "partition", "--oneliner"] >>= \case
   Left failure -> throwIO (ScontrolFailed failure)
   Right out    -> either throwIO pure (parseBillingPerCpu (T.pack out))
 

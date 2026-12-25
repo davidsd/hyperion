@@ -14,6 +14,7 @@ import Data.Attoparsec.Text    (char, decimal, endOfInput, parseOnly, sepBy1,
                                 takeWhile1)
 import Data.Attoparsec.Text    qualified as Attoparsec
 import Data.Char               (isSpace)
+import Data.List               (isPrefixOf)
 import Data.Maybe              (catMaybes)
 import Data.Text               qualified as T
 import Data.Time.Clock         (NominalDiffTime)
@@ -26,9 +27,11 @@ import Options.Applicative     (ReadM, auto, eitherReader, help, long, metavar,
                                 option, short, strOption, value)
 import Options.Applicative     qualified as Applicative
 import System.Directory.OsPath (createDirectoryIfMissing)
+import System.Environment      (getEnvironment)
 import System.Exit             (ExitCode (..))
 import System.IO.Error         (isDoesNotExistError, isPermissionError)
-import System.Process          (proc, readCreateProcessWithExitCode)
+import System.Process          (CreateProcess (env), proc,
+                                readCreateProcessWithExitCode)
 
 -- | Error from running @sbatch@.
 data SbatchError = SbatchError
@@ -181,14 +184,23 @@ sbatchOutputParser = MkJobNumber <$> ("Submitted batch job " *> takeWhile1 (not 
 -- script given as the 'OsPath' input parameter. @sbatch@ runs without a shell
 -- and reads the script, as is, from stdin. If @sbatch@ cannot be started or
 -- fails then throws 'SbatchError'.
+--
+-- The caller may itself run in a Slurm job. sbatch would pass on that job's
+-- @SLURM_@ variables, and @srun@ in the new job obeys some of them: with
+-- @SLURM_CPU_BIND@ every process would be put on the caller's CPUs. So sbatch
+-- is started without them, but for the one that says where Slurm's
+-- configuration is.
 sbatchScript :: SbatchOptions -> OsPath -> IO JobNumber
 sbatchScript opts script = do
   mapM_ (createDirectoryIfMissing True) $
     catMaybes [ chdir opts
               , fmap takeDirectory opts.output
               ]
+  environment <- filter (not . ofCallersJob . fst) <$> getEnvironment
   outcome <- tryJust startFailure $
-    readCreateProcessWithExitCode (proc "sbatch" (map toString sbatchArgs)) (toString wrappedScript)
+    readCreateProcessWithExitCode
+      (proc "sbatch" (map toString sbatchArgs)) { env = Just environment }
+      (toString wrappedScript)
   case outcome of
     Left e -> Log.throw (SbatchError (Left e) input)
     Right (exit, out, err) -> case (exit, parseOnly sbatchOutputParser (T.pack out)) of
@@ -196,6 +208,7 @@ sbatchScript opts script = do
       _                      -> Log.throw (SbatchError (Right (exit, fromString out, fromString err)) input)
   where
     sbatchArgs = sBatchOptionArgs opts
+    ofCallersJob name = "SLURM_" `isPrefixOf` name && name /= "SLURM_CONF"
     input = shellEsc "sbatch" sbatchArgs <> "\n" <> wrappedScript
     -- Other IO errors can come after sbatch has submitted the job, so
     -- retrying on them could submit it twice.

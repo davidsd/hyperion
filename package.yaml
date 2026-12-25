@@ -24,6 +24,7 @@ library:
     - base
     - base64
     - binary
+    - binary-instances
     - binaryhash
     - bytestring
     - bytestring-conversion
@@ -39,6 +40,7 @@ library:
     - file-io
     - filepath
     - hyperion-static
+    - hyperion-static-plugin
     - lens
     - mime-mail
     - mtl
@@ -75,8 +77,11 @@ tests:
     source-dirs: test
     main: Main.hs
     dependencies:
+      - aeson
       - async
       - base
+      - binary
+      - bytestring
       - containers
       - directory
       - distributed-process

@@ -37,6 +37,7 @@ library
       Hyperion.ObjectId
       Hyperion.OsPath
       Hyperion.OsString
+      Hyperion.Program
       Hyperion.ProgramId
       Hyperion.Remote
       Hyperion.Server
@@ -67,6 +68,7 @@ library
     , base
     , base64
     , binary
+    , binary-instances
     , binaryhash
     , bytestring
     , bytestring-conversion
@@ -82,6 +84,7 @@ library
     , file-io
     , filepath
     , hyperion-static
+    , hyperion-static-plugin
     , lens
     , mime-mail
     , mtl
@@ -185,8 +188,11 @@ test-suite hyperion-test
       test
   ghc-options: -Wall -Wcompat -Wincomplete-record-updates -Wincomplete-uni-patterns -Wredundant-constraints -O2 -Wunused-packages -threaded
   build-depends:
-      async
+      aeson
+    , async
     , base
+    , binary
+    , bytestring
     , containers
     , directory
     , distributed-process

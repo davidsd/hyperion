@@ -12,7 +12,7 @@ module Hyperion.Slurm.Scancel
 
 import Control.Exception      (Exception, throwIO)
 import Data.Text              qualified as T
-import Hyperion.Slurm.Command (CommandFailure, readCommand)
+import Hyperion.Slurm.Command (CommandFailure, runSlurmCommand)
 import Hyperion.Slurm.JobId   (JobNumber, jobNumberText)
 
 -- | @scancel@ could not be run, failed, or did not end.
@@ -25,6 +25,6 @@ data ScancelError = MkScancelError
 -- | Cancels the given job, pending or running. A job that has already
 -- ended is not an error. Throws 'ScancelError'.
 scancel :: JobNumber -> IO ()
-scancel job = readCommand "scancel" [T.unpack (jobNumberText job)] >>= \case
+scancel job = runSlurmCommand "scancel" [T.unpack (jobNumberText job)] >>= \case
   Right _      -> pure ()
   Left failure -> throwIO (MkScancelError { job = job, failure = failure })
